@@ -1,0 +1,1 @@
+ALTER TABLE catalog ADD COLUMN department TEXT NOT NULL DEFAULT '';

@@ -1,0 +1,1 @@
+ALTER TABLE catalog ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';

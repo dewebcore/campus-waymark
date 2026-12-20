@@ -1,0 +1,206 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { actionItems, areas, financePeriodEntries, financeSummary, initialWorkspace, localDate, makeEntry, money, spendingBreakdown, type Area, type Entry, type Workspace } from './model';
+import { catalogEntry, relevantCatalog, type CatalogRecord } from './catalog';
+import { campusDirectory, directoryEntry, orientationLinks, searchDirectory } from './oau';
+import './style.css';
+
+type Page = 'overview' | Area | 'profile';
+const names: Record<Page,string> = { overview:'Overview',academic:'Academics',finance:'Finance',campus:'Campus guide',onboarding:'Fresher guide',community:'Community',opportunities:'Opportunities',announcements:'Announcements',actions:'Action centre',profile:'Profile & settings' };
+const paths: Record<Page,React.ReactNode> = {
+ overview:<><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="3" y="14" width="8" height="7" rx="2"/><rect x="14" y="11" width="7" height="10" rx="2"/></>,
+ academic:<><path d="m2 9 10-5 10 5-10 5z"/><path d="M6 11v6c4 3 8 3 12 0v-6M22 9v7"/></>,
+ finance:<><rect x="3" y="5" width="18" height="15" rx="3"/><path d="M3 9h18M15 14h3"/></>,
+ campus:<><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15"/></>,
+ onboarding:<><path d="M6 3h12v18H6zM9 8h6M9 12h6M9 16h4"/></>,
+ community:<><circle cx="9" cy="8" r="3"/><path d="M2 20c0-5 3-7 7-7s7 2 7 7M16 5a3 3 0 0 1 0 6M18 14c3 1 4 3 4 6"/></>,
+ opportunities:<><path d="m12 2 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z"/></>,
+ announcements:<><path d="M3 10v5h4l10 4V5L7 10zM7 15l2 6h4l-2-5M20 9v6"/></>,
+ actions:<><rect x="4" y="5" width="16" height="16" rx="3"/><path d="m8 13 3 3 5-7M8 3v4M16 3v4"/></>,
+ profile:<><circle cx="12" cy="8" r="4"/><path d="M4 21c0-5 3-8 8-8s8 3 8 8"/></>
+};
+function Icon({page}:{page:Page}) { return <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[page]}</svg> }
+function Mark() { return <svg className="mark" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#d3ed91"/><path d="M9 27 18 10l5 10 4-7 5 14H9Z" fill="#173d35"/><path d="m15 27 5-10 5 10" stroke="#d3ed91" strokeWidth="2" fill="none"/></svg> }
+function CampusArt() { return <svg className="campus-art" viewBox="0 0 440 210" fill="none" aria-hidden="true">
+ <circle cx="319" cy="54" r="43" fill="#d4eb94" opacity=".88"/><path d="M0 172c78-34 112-15 174-22s108-29 266-3v63H0z" fill="#709f77"/>
+ <path d="M0 188c101-34 165-18 244-20s131-20 196-12v54H0z" fill="#487d60"/>
+ <g stroke="#244e3d" strokeWidth="2" strokeLinejoin="round">
+ <path d="M122 150V91l88-24 88 24v60z" fill="#e7d7a9"/><path d="m110 92 100-31 101 31-8 8-93-25-94 25z" fill="#b6905d"/>
+ <path d="M142 103h132v48H142z" fill="#f2e5c2"/><path d="M151 107h9v43h-9zM178 107h9v43h-9zM205 107h9v43h-9zM232 107h9v43h-9zM259 107h9v43h-9z" fill="#c8b585"/>
+ <path d="M193 151v-25c0-16 31-16 31 0v25" fill="#46745a"/><path d="M131 151h155l13 8H117z" fill="#d4be8a"/>
+ <path d="M67 166v-38m-16 12 16 9 17-10M356 153v-47m-18 17 18 12 20-16" strokeWidth="4"/>
+ <path d="M44 132c-5-18 10-32 23-30 19-2 31 17 24 33-6 16-40 18-47-3z" fill="#8cba73"/>
+ <path d="M329 111c-5-22 10-38 28-38 22-3 37 20 30 41-6 19-51 23-58-3z" fill="#88b574"/>
+ </g><path d="M185 163c-17 16-33 29-50 47h98c-8-20-14-33-23-47" fill="#c7b586" opacity=".85"/>
+ </svg> }
+const blankCategory: Record<Area,string[]> = {
+ academic:['Lecture','Assessment','Assignment','Course','Resource','Exam'],finance:['Expense','Income','Budget','Obligation'],campus:['Building','Office','Library','Service','Other'],
+ onboarding:['Personal checklist'],community:['Study group','Question','Discussion','Resource','Reply'],opportunities:['Scholarship','Internship','Training','Event','Other'],announcements:['Personal note'],actions:['Task','Reminder']
+};
+const storageKey = 'campus-waymark-workspace-v1';
+function load(): Workspace { try { const raw=localStorage.getItem(storageKey); if(raw) { const parsed=JSON.parse(raw); if(parsed.profile && Array.isArray(parsed.entries)) return parsed; } } catch {} return structuredClone(initialWorkspace); }
+function App() {
+ const [workspace,setWorkspace]=useState<Workspace>(load);
+ const [page,setPage]=useState<Page>('overview');
+ const [editing,setEditing]=useState<Entry|null>(null);
+ const [menu,setMenu]=useState(false);
+ const [query,setQuery]=useState('');
+ const [categoryFilter,setCategoryFilter]=useState('');
+ const [period,setPeriod]=useState<'all'|'week'|'month'>('all');
+ const [notice,setNotice]=useState('');
+ const [catalog,setCatalog]=useState<Entry[]>([]);
+ const [connection,setConnection]=useState('Local workspace');
+ const [nextOffset,setNextOffset]=useState<number|null>(null);
+ const [loadingCatalog,setLoadingCatalog]=useState(false);
+ useEffect(()=>{try {localStorage.setItem(storageKey,JSON.stringify(workspace));} catch {setNotice('Storage is unavailable. Changes may not persist.');}},[workspace]);
+ const catalogUrl=(offset:number)=>{
+  const base=String(import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/,'');
+  const params=new URLSearchParams({university:workspace.profile.university,offset:String(offset),q:query});
+  if (areas.includes(page as Area)) params.set('area',page);
+  return base+'/api/catalog?'+params;
+ };
+ const decodeCatalog=(records:CatalogRecord[])=>relevantCatalog(records,workspace.profile,new Date().toISOString().slice(0,10))
+   .map(catalogEntry).filter((e):e is Entry=>e!==null);
+ useEffect(()=>{
+  if (!import.meta.env.PROD && !import.meta.env.VITE_API_URL) return;
+  let current=true;
+  setCatalog([]);setNextOffset(null);setLoadingCatalog(true);
+  const timer=window.setTimeout(()=>{
+   fetch(catalogUrl(0)).then(r=>{if(!r.ok) throw Error();return r.json() as Promise<{items:CatalogRecord[];nextOffset:number|null}>})
+    .then(d=>{if(current){setCatalog(decodeCatalog(d.items));setNextOffset(d.nextOffset);setConnection('Catalog connected')}})
+    .catch(()=>{if(current)setConnection('Catalog unavailable')})
+    .finally(()=>{if(current)setLoadingCatalog(false)});
+  },200);
+  return()=>{current=false;window.clearTimeout(timer)};
+ },[workspace.profile.university,workspace.profile.faculty,workspace.profile.department,page,query]);
+ const loadMore=async()=>{
+  if(nextOffset===null||loadingCatalog)return;
+  setLoadingCatalog(true);
+  try{
+   const r=await fetch(catalogUrl(nextOffset));if(!r.ok)throw Error();
+   const d=await r.json() as {items:CatalogRecord[];nextOffset:number|null};
+   setCatalog(old=>[...old,...decodeCatalog(d.items)]);setNextOffset(d.nextOffset);
+  }catch{setNotice('Unable to load more catalog entries. Please try again.');}
+  finally{setLoadingCatalog(false)}
+ };
+ const go=(p:Page)=>{setPage(p);setMenu(false);setQuery('');setCategoryFilter('');setNotice(''); window.scrollTo(0,0)};
+ const all=useMemo(()=>[...workspace.entries,...catalog.filter(c=>!workspace.entries.some(e=>e.catalogId===c.id))],[workspace.entries,catalog]);
+ const actions=actionItems(workspace.entries);
+ const summary=financeSummary(workspace.entries);
+ const periodEntries=financePeriodEntries(workspace.entries,period);
+ const periodSummary=financeSummary(periodEntries);
+ const spending=spendingBreakdown(periodEntries);
+ const showOau=workspace.profile.university.trim().toLowerCase()==='obafemi awolowo university';
+ const directoryResults=showOau?searchDirectory(campusDirectory,query,categoryFilter):[];
+ const save=(entry:Entry)=>{setWorkspace(w=>({...w,entries:w.entries.some(e=>e.id===entry.id)?w.entries.map(e=>e.id===entry.id?entry:e):[...w.entries,entry]}));setEditing(null);setNotice('Saved to your workspace.');};
+ const change=(id:string,status:string)=>{setWorkspace(w=>({...w,entries:w.entries.map(e=>e.id===id?{...e,status,snoozedUntil:undefined}:e)}));setNotice('Updated your workspace.')};
+ const snooze=(id:string)=>{const next=new Date();next.setDate(next.getDate()+1);setWorkspace(w=>({...w,entries:w.entries.map(e=>e.id===id?{...e,snoozedUntil:next.toISOString().slice(0,10)}:e)}));setNotice('Reminder snoozed until tomorrow.')};
+ const remove=(id:string)=>{setWorkspace(w=>({...w,entries:w.entries.filter(e=>e.id!==id&&e.parentId!==id)}));setEditing(null);setNotice('Entry removed.')};
+ const saveCatalog=(e:Entry)=>{
+  const id=crypto.randomUUID();
+  const copy={...e,id,catalogId:e.id,status:'Open',progress:e.area==='opportunities'?'Saved':undefined};
+  setWorkspace(w=>({...w,entries:[...w.entries.map(r=>r.parentId===e.id?{...r,parentId:id}:r),copy]}));
+  setNotice('Saved to your workspace.');
+ };
+ const readNotice=(id:string)=>{setWorkspace(w=>({...w,readNoticeIds:[...new Set([...(w.readNoticeIds||[]),id])]}))};
+ const unread=catalog.filter(e=>e.area==='announcements'&&!workspace.readNoticeIds?.includes(e.catalogId||e.id));
+ const highlights=catalog.filter(e=>['announcements','opportunities','academic'].includes(e.area)).slice(0,3);
+ const add=(area:Area)=>setEditing(makeEntry(area,{category:blankCategory[area][0]}));
+ const nav=(p:Page)=><button key={p} className={'nav-item '+(page===p?'active':'')} onClick={()=>go(p)}><Icon page={p}/><span>{names[p]}</span>{p==='actions'&&actions.length>0&&<b className="nav-count">{actions.length}</b>}</button>;
+ const displayEntries=page in blankCategory ? all.filter(e=>e.area===page && !e.parentId && (!categoryFilter||e.category===categoryFilter) && (!query || (e.title+' '+e.detail+' '+e.category+' '+(e.group||'')).toLowerCase().includes(query.toLowerCase()))).sort((a,b)=>page==='academic'?(a.date||'9999').localeCompare(b.date||'9999')||(a.time||'').localeCompare(b.time||''):0) : [];
+ const personal=(e:Entry)=>workspace.entries.some(x=>x.id===e.id);
+ const row=(e:Entry)=><div className="entry" key={e.id}><div className="entry-icon"><Icon page={e.area}/></div><div className="entry-body"><div className="entry-top"><strong>{e.title}</strong><span className="pill">{personal(e)?e.status:e.verification||'Unverified'}</span></div><p>{e.detail || e.category}</p>{e.eligibility&&<p>Eligibility · {e.eligibility}</p>}<div className="meta">{[e.category,e.group,e.date,e.time,e.area==='finance'?money(e.amount):'',e.progress,e.updatedAt?'Updated '+e.updatedAt.slice(0,10):''].filter(Boolean).join(' · ')}{e.source && <a href={/^https?:\/\//i.test(e.source)?e.source:undefined} target="_blank" rel="noreferrer"> · Source</a>}</div>
+ {!personal(e)&&<div className="row-actions"><button onClick={()=>saveCatalog(e)}>Save to workspace</button>{e.area==='announcements'&&<button onClick={()=>readNotice(e.id)}>{workspace.readNoticeIds?.includes(e.id)?'Read':'Mark as read'}</button>}</div>}
+ {personal(e)&&<div className="row-actions"><button onClick={()=>setEditing(e)}>Edit</button>{!['Completed','Dismissed'].includes(e.status)&&<><button onClick={()=>change(e.id,'Completed')}>Complete</button><button onClick={()=>snooze(e.id)}>Snooze</button></>}{(e.area==='actions'||e.area==='onboarding')&&<button onClick={()=>change(e.id,'Dismissed')}>Dismiss</button>}{e.area==='announcements'&&e.catalogId&&<button onClick={()=>readNotice(e.catalogId!)}>{workspace.readNoticeIds?.includes(e.catalogId)?'Read':'Mark as read'}</button>}</div>}
+ {e.area==='community'&&!e.parentId&&<div className="thread">
+  {workspace.entries.filter(r=>r.parentId===e.id).map(r=><div className="reply" key={r.id}><p>{r.detail||r.title}</p><button className="text-button" onClick={()=>setEditing(r)}>Edit reply</button></div>)}
+  <button className="text-button" onClick={()=>setEditing(makeEntry('community',{parentId:e.id,category:'Reply',title:'Reply to '+e.title}))}>Add personal reply</button>
+ </div>}
+ </div></div>;
+ return <div className="shell">
+ <header className="mobile-bar"><button onClick={()=>setMenu(!menu)} aria-label="Toggle navigation">☰</button><Mark/><strong>Campus Waymark</strong></header>
+ {menu&&<button className="scrim" aria-label="Close navigation" onClick={()=>setMenu(false)}/>}
+ <aside className={'sidebar '+(menu?'shown':'')}><div className="brand"><Mark/><div><strong>Campus Waymark</strong><small>STUDENT WORKSPACE</small></div></div>
+ <div className="nav-label">WORKSPACE</div><nav>{(['overview','actions','academic','finance'] as Page[]).map(nav)}</nav>
+ <div className="nav-label">EXPLORE</div><nav>{(['campus','onboarding','community','opportunities','announcements'] as Page[]).map(nav)}</nav>
+ <div className="side-bottom">{nav('profile')}<div className="side-note"><span className="dot"/>{connection}</div></div></aside>
+ <main><div className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{names[page]}</b></div><div className="top-actions"><button className="text-button" onClick={()=>go('announcements')}>Notices{unread.length?' · '+unread.length:''}</button><button className="avatar" onClick={()=>go('profile')} aria-label="Open profile">{workspace.profile.name.charAt(0).toUpperCase()}</button></div></div>
+ <div className="content">
+ {notice&&<div role="status" className="notice">{notice}</div>}
+ {page==='overview'?<>
+ <section className="hero"><div className="hero-copy"><div className="eyebrow light">YOUR STUDENT WORKSPACE</div><h1>Welcome, {workspace.profile.name}.</h1><p>Your university experience, connected. Keep your plans, priorities and campus life in one place.</p><button className="hero-button" onClick={()=>go('actions')}>Open action centre <span>→</span></button></div><CampusArt/></section>
+ <div className="section-head"><div><div className="eyebrow">YOUR WORKSPACE</div><h2>At a glance</h2></div><button className="text-button" onClick={()=>go('profile')}>Edit profile →</button></div>
+ <div className="stats"><button onClick={()=>go('actions')}><span className="stat-icon"><Icon page="actions"/></span><small>Open actions</small><strong>{actions.length}</strong><em>View priorities →</em></button>
+ <button onClick={()=>go('academic')}><span className="stat-icon gold"><Icon page="academic"/></span><small>Academic entries</small><strong>{workspace.entries.filter(e=>e.area==='academic').length}</strong><em>Open planner →</em></button>
+ <button onClick={()=>go('finance')}><span className="stat-icon blue"><Icon page="finance"/></span><small>Planned balance</small><strong>{money(summary.remaining)}</strong><em>View finance →</em></button></div>
+ <div className="dashboard-grid"><section className="panel"><div className="panel-head"><h3>Priority actions</h3><button className="text-button" onClick={()=>go('actions')}>View all →</button></div>{actions.length?actions.slice(0,4).map(row):<div className="empty">No open actions. Add a task or explore the fresher guide.</div>}</section>
+ <section className="panel"><div className="panel-head"><h3>Quick access</h3></div>{(['academic','campus','opportunities','community'] as Area[]).map(p=><button className="quick" key={p} onClick={()=>go(p)}><span className="entry-icon"><Icon page={p}/></span><strong>{names[p]}</strong><span>→</span></button>)}</section></div>
+ {highlights.length>0&&<section className="panel directory-list"><div className="panel-head"><h3>From your campus</h3><span className="meta">Matched to your profile</span></div>{highlights.map(row)}</section>}
+ </>:page==='profile'?<><div className="eyebrow">WORKSPACE</div><h1>Profile & settings</h1><p className="sub">Set your academic context for this local workspace.</p><ProfileForm profile={workspace.profile} onSave={profile=>{setWorkspace(w=>({...w,profile}));setNotice('Profile saved.')}}/></>:
+ <><div className="eyebrow">STUDENT WORKSPACE</div><div className="page-title"><h1>{names[page]}</h1><button className="primary" onClick={()=>add(page)}>+ Add entry</button></div>
+ <p className="sub">{descriptions[page]}</p>
+ {page==='finance'&&<><div className="period-control"><label>Summary period <select value={period} onChange={e=>setPeriod(e.target.value as typeof period)}><option value="all">All time</option><option value="week">This week</option><option value="month">This month</option></select></label></div>
+ <div className="stats finance-stats">{[['Income',periodSummary.income],['Spent',periodSummary.spent],['After obligations',periodSummary.projected]].map(([label,n])=><div className="stat" key={String(label)}><small>{label}</small><strong>{money(Number(n))}</strong></div>)}</div>
+ {period!=='all'&&<p className="meta">Only dated financial entries are included in this period.</p>}
+ {periodSummary.budget>0&&<div className="progress">Budget used · {money(periodSummary.spent)} of {money(periodSummary.budget)}<progress className="budget-progress" max={periodSummary.budget} value={periodSummary.spent}/></div>}
+ {periodSummary.projected<0&&<div role="status" className="notice">Your expenses and outstanding obligations exceed recorded income by {money(-periodSummary.projected)}.</div>}
+ {spending.length>0&&<section className="panel breakdown"><h3>Spending by category</h3>{spending.map(([category,amount])=><div key={category}><span>{category}</span><strong>{money(amount)}</strong></div>)}</section>}</>}
+ {page==='academic'&&<section className="panel timetable"><div className="panel-head"><h3>Upcoming schedule</h3><span className="meta">From your planner</span></div>
+ {workspace.entries.filter(e=>e.area==='academic'&&e.date>=localDate()&&e.status==='Open'&&['Lecture','Assessment','Assignment','Exam'].includes(e.category)).sort((a,b)=>a.date.localeCompare(b.date)||(a.time||'').localeCompare(b.time||'')).slice(0,5).map(row)}
+ {!workspace.entries.some(e=>e.area==='academic'&&e.date>=localDate()&&e.status==='Open'&&['Lecture','Assessment','Assignment','Exam'].includes(e.category))&&<div className="empty">Add a dated lecture or assessment to see it here.</div>}</section>}
+ {page==='onboarding'&&<div className="progress">Checklist progress · {workspace.entries.filter(e=>e.area==='onboarding'&&e.status==='Completed').length} of {workspace.entries.filter(e=>e.area==='onboarding').length} completed</div>}
+ {page==='onboarding'&&showOau&&<section className="panel directory-list"><div className="panel-head"><h3>OAU orientation sources</h3></div>{orientationLinks.map(link=><a className="quick" href={link.source} target="_blank" rel="noreferrer" key={link.title}><strong>{link.title}</strong><span>↗</span></a>)}</section>}
+ {page==='actions'&&<section className="panel"><div className="panel-head"><h3>Connected priorities</h3></div>{actions.length?actions.map(row):<div className="empty">Your action centre is clear.</div>}</section>}
+ <div className="list-head"><h3>{page==='actions'?'Your tasks': 'Entries'}</h3><div className="list-filters"><select aria-label="Filter by category" value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="">All categories</option>{[...new Set([...blankCategory[page],...all.filter(e=>e.area===page).map(e=>e.category),...(page==='campus'&&showOau?campusDirectory.map(e=>e.category):[])])].map(c=><option key={c}>{c}</option>)}</select><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries" aria-label="Search entries"/></div></div>
+ {page==='campus'&&showOau&&<section className="panel directory-list"><div className="panel-head"><h3>OAU directory</h3><span className="meta">{directoryResults.length} results</span></div>
+ {directoryResults.length?directoryResults.map(item=><div className="entry" key={item.id}><div className="entry-icon"><Icon page="campus"/></div><div className="entry-body"><strong>{item.title}</strong><p>{item.detail}</p><div className="meta">{item.category} · <a href={item.source} target="_blank" rel="noreferrer">OAU source ↗</a></div><div className="row-actions"><button disabled={workspace.entries.some(e=>e.catalogId===item.id)} onClick={()=>save(directoryEntry(item))}>{workspace.entries.some(e=>e.catalogId===item.id)?'Saved':'Save to workspace'}</button></div></div></div>):<div className="empty">No directory matches.</div>}</section>}
+ <section className="panel">{displayEntries.length?displayEntries.map(row):<div className="empty">No entries yet. Add an entry to start organising this area.</div>}</section>
+ {loadingCatalog&&<p role="status" className="meta">Loading catalog…</p>}
+ {nextOffset!==null&&<button className="text-button load-more" onClick={loadMore} disabled={loadingCatalog}>Load more catalog entries</button>}
+ </>}
+ <footer>Campus Waymark · Independent student workspace · {workspace.profile.university}</footer>
+ </div></main>
+ {editing&&<EntryEditor entry={editing} onSave={save} onClose={()=>setEditing(null)} onRemove={remove} existing={personal(editing)}/>}
+ </div>
+}
+const descriptions: Record<Area,string> = {
+ academic:'Organise courses, lectures, assessments, resources and important dates.',
+ finance:'Track your own budgets, expenses and obligations. Figures are personal estimates.',
+ campus:'Save locations and directions with their source for future reference.',
+ onboarding:'Track your personal onboarding tasks. Confirm formal requirements with the university.',
+ community:'Organise study groups, questions and replies in this browser. Shared discussions are not connected yet.',
+ opportunities:'Save opportunities and track deadlines using their original sources.',
+ announcements:'Keep important notices and their sources together.',
+ actions:'Review tasks generated from your planner and manage personal reminders.'
+};
+function ProfileForm({profile,onSave}:{profile:Workspace['profile'];onSave:(p:Workspace['profile'])=>void}) {
+ const [draft,setDraft]=useState(profile);
+ return <form className="panel form" onSubmit={e=>{e.preventDefault();onSave(draft)}}>{(['name','university','faculty','department','level'] as const).map(k=><label key={k}>{k[0].toUpperCase()+k.slice(1)}<input required={k==='name'||k==='university'} value={draft[k]} onChange={e=>setDraft({...draft,[k]:e.target.value})}/></label>)}<button className="primary">Save profile</button><p className="meta">This workspace is stored in this browser. Avoid entering sensitive information on shared devices.</p></form>
+}
+function EntryEditor({entry,onSave,onClose,onRemove,existing}:{entry:Entry;onSave:(e:Entry)=>void;onClose:()=>void;onRemove:(id:string)=>void;existing:boolean}) {
+ const [draft,setDraft]=useState(entry);
+ useEffect(()=>{const fn=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',fn);return()=>window.removeEventListener('keydown',fn)},[onClose]);
+ return <div className="overlay" onMouseDown={onClose}><div role="dialog" aria-modal="true" aria-label="Edit entry" className="modal" onMouseDown={e=>e.stopPropagation()}><div className="panel-head"><h2>{existing?'Edit':'Add'} {names[entry.area]}</h2><button className="text-button" onClick={onClose}>Close</button></div>
+ <form className="form" onSubmit={e=>{
+  e.preventDefault();
+  const fields=new FormData(e.currentTarget);
+  onSave({...draft,date:String(fields.get('date')||''),time:String(fields.get('time')||''),
+   amount:entry.area==='finance'?Number(fields.get('amount')):draft.amount});
+ }}>
+ <label>Title<input autoFocus required value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
+ <label>Category<select value={draft.category} onChange={e=>setDraft({...draft,category:e.target.value})}>{blankCategory[entry.area].filter(c=>c!=='Reply'||!!draft.parentId).map(c=><option key={c}>{c}</option>)}</select></label>
+ <label>Details<textarea value={draft.detail} onChange={e=>setDraft({...draft,detail:e.target.value})}/></label>
+ {['academic','community','finance'].includes(entry.area)&&<label>{entry.area==='academic'?'Course code':entry.area==='community'?'Study group':'Spending category'}<input value={draft.group||''} onChange={e=>setDraft({...draft,group:e.target.value})}/></label>}
+ <label>Date<input name="date" type="date" defaultValue={draft.date}/></label>
+ {entry.area==='academic'&&<label>Time<input name="time" type="time" defaultValue={draft.time||''}/></label>}
+ {entry.area==='opportunities'&&<label>Application progress<select value={draft.progress||'Saved'} onChange={e=>setDraft({...draft,progress:e.target.value})}>{['Saved','Preparing','Applied','Outcome received'].map(s=><option key={s}>{s}</option>)}</select></label>}
+ {entry.area==='finance'&&<label>Amount (NGN)<input name="amount" type="number" min="0" step="0.01" required defaultValue={draft.amount}/></label>}
+ <label>Source URL (optional)<input type="url" pattern="https?://.+" value={draft.source} onChange={e=>setDraft({...draft,source:e.target.value})}/></label>
+ <label>Status<select value={draft.status} onChange={e=>setDraft({...draft,status:e.target.value})}>{['Open','Completed','Dismissed','Archived'].map(s=><option key={s}>{s}</option>)}</select></label>
+ <div className="form-actions"><button className="primary">Save entry</button>{existing&&<button type="button" className="danger" onClick={()=>{if(window.confirm('Remove this entry?'))onRemove(entry.id)}}>Remove</button>}</div>
+ </form></div></div>
+}
+createRoot(document.getElementById('root')!).render(<App/>);
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator) window.addEventListener('load', () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); });
+

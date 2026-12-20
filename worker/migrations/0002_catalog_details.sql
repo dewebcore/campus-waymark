@@ -1,0 +1,9 @@
+-- Add editorial metadata to the public catalog.
+ALTER TABLE catalog ADD COLUMN verification TEXT NOT NULL DEFAULT 'Unverified';
+ALTER TABLE catalog ADD COLUMN faculty TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog ADD COLUMN department TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog ADD COLUMN course TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog ADD COLUMN eligibility TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog ADD COLUMN effective_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog ADD COLUMN kind TEXT NOT NULL DEFAULT '';

@@ -1,0 +1,1 @@
+ALTER TABLE catalog ADD COLUMN eligibility TEXT NOT NULL DEFAULT '';

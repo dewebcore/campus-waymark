@@ -1,0 +1,1 @@
+ALTER TABLE catalog ADD COLUMN faculty TEXT NOT NULL DEFAULT '';

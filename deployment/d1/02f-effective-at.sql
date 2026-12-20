@@ -1,0 +1,1 @@
+ALTER TABLE catalog ADD COLUMN effective_at TEXT NOT NULL DEFAULT '';
