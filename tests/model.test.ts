@@ -54,7 +54,7 @@ test('status reports database readiness and assets are delegated', async () => {
   const preview=await worker.fetch(new Request('https://example.test/'),{DB:env.DB} as never);
   assert.equal(preview.status,200);
   assert.match(preview.headers.get('content-type')||'',/text\/html/);
-  assert.match(await preview.text(),/https:\/\/campus-waymark-server\.dewebcore\.workers\.dev/);
+  assert.match(await preview.text(),/https:\/\/campus-waymark\.pages\.dev/);
 });
 test('catalog migration supports real SQLite reads', async () => {
   const database = new DatabaseSync(':memory:');

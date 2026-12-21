@@ -1,11 +1,15 @@
-const CACHE = 'waymark-shell-v1';
+const CACHE = 'waymark-shell-v2';
+const BASE = new URL(self.registration.scope).pathname;
+const PUBLIC_FILES = [BASE + 'icon.svg', BASE + 'manifest.webmanifest'];
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    await cache.addAll(['/', '/icon.svg', '/manifest.webmanifest']);
-    const shell = await cache.match('/');
+    await cache.addAll([BASE, ...PUBLIC_FILES]);
+    const shell = await cache.match(BASE);
+    if (!shell) return;
     const html = await shell.text();
-    const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map(match => match[1]);
+    const assets = [...html.matchAll(/(?:src|href)="([^"]*\/assets\/[^\"]+)"/g)]
+      .map(match => new URL(match[1], self.location.origin).pathname);
     await cache.addAll(assets);
   })());
 });
@@ -14,10 +18,10 @@ self.addEventListener('activate', event => {
 });
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith(BASE + 'api/')) return;
   if (event.request.mode === 'navigate') {
-    event.respondWith(fetch(event.request).catch(() => caches.match('/').then(response => response || Response.error())));
-  } else if (url.pathname.startsWith('/assets/') || ['/icon.svg','/manifest.webmanifest'].includes(url.pathname)) {
+    event.respondWith(fetch(event.request).catch(() => caches.match(BASE).then(response => response || Response.error())));
+  } else if (url.pathname.startsWith(BASE + 'assets/') || PUBLIC_FILES.includes(url.pathname)) {
     event.respondWith(caches.open(CACHE).then(async cache => {
       const cached = await cache.match(event.request);
       if (cached) return cached;

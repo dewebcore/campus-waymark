@@ -2,11 +2,15 @@
 
 Campus Waymark is an independent student workspace initially focused on Obafemi Awolowo University. It does not claim university endorsement.
 
+Live sites: [Cloudflare Pages](https://campus-waymark.pages.dev) · [GitHub Pages](https://dewebcore.github.io/campus-waymark). The Worker endpoint is an API backend and a Cloudflare dashboard preview fallback.
+
 ## Implemented
 
 - Responsive workspace for academic plans, budgets, campus directory, fresher checklist, opportunities, notices and a unified action centre.
 - Local-first planner with optional account sign-in and cross-device workspace sync.
 - Worker-backed account registration, sign-in, sign-out and persistent secure sessions.
+- Turnstile-protected registration, sign-in and password changes. New accounts wait for manual student review through Cloudflare D1.
+- Hashed private verification phrase for manual review and an operator-run offline password recovery path when email delivery is unavailable.
 - University-scoped course, faculty, department and study group communities with posts, comments, reporting and moderator-only post actions.
 - Published catalog reads from D1, source and verification labels, and installable PWA shell with offline asset caching.
 - Prepared D1 schemas for notification history, administrative roles, audit events and payment records.
@@ -25,8 +29,8 @@ The browser planner remains usable while signed out. Signed-in workspace records
 
 ## Database and deployment
 
-The Worker uses the existing `campus-waymark-server` Worker and `campus-waymark` D1 database binding `DB`. Migrations 0001–0004 are additive. Before applying them in production, inspect the live schema and migration history and take a recovery point. Never reset the database. See [operations](docs/operations.md) and [architecture](docs/architecture.md).
+The Worker uses the existing `campus-waymark-server` Worker and `campus-waymark` D1 database binding `DB`. Migrations 0001–0005 are additive. Before applying migrations in another environment, inspect its live schema and migration history and take a recovery point. Never reset the database. See [operations](docs/operations.md) and [architecture](docs/architecture.md).
 
-The application still needs an email delivery provider for account verification and password recovery. Administrative role grants need a trusted operator bootstrap. Paystack and Remita credentials are not configured, so live payment actions are not available. Institutional integrations and privileged OAU data are not assumed. Only sources explicitly marked as verified should be presented as independently verified university information.
+Email delivery is not configured. Account approval and password recovery use documented Cloudflare D1 operator procedures. Administrative role grants need a trusted operator bootstrap. Paystack and Remita credentials are not configured, so live payment actions are not available. Institutional integrations and privileged OAU data are not assumed. Only sources explicitly marked as verified should be presented as independently verified university information.
 
 No security audit, regulatory compliance review or live production deployment is claimed by this README. Confirm the production domain and run a post-deployment smoke check after migrations and deployment.

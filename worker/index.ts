@@ -11,9 +11,11 @@ interface Statement {
 }
 interface Database { prepare(sql:string):Statement; batch<T=unknown>(statements:Statement[]):Promise<D1Result<T>[]> }
 interface Assets { fetch(request:Request):Promise<Response> }
-interface Env { DB:Database; ASSETS?:Assets }
+interface Env { DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string }
 type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string};
 const areas = new Set<Area>(['academic','finance','campus','onboarding','community','opportunities','announcements','actions']);
+const manualQuestion='What private phrase did you choose for manual student verification?';
+const frontendOrigins=new Set(['https://dewebcore.github.io','https://campus-waymark.pages.dev','http://localhost:5173','http://127.0.0.1:5173','http://localhost:8787','http://127.0.0.1:8787']);
 const sessionDays = 7;
 
 function json(data:unknown,status=200,headers?:HeadersInit) {
@@ -24,8 +26,8 @@ function json(data:unknown,status=200,headers?:HeadersInit) {
   return new Response(JSON.stringify(data),{status,headers:result});
 }
 function previewPage() {
-  const destination='https://campus-waymark-server.dewebcore.workers.dev/';
-  return new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open Campus Waymark</title><body style="font:16px system-ui,sans-serif;max-width:42rem;margin:12vh auto;padding:2rem;color:#20372e"><h1>Open the live Campus Waymark app</h1><p>Cloudflare’s dashboard preview does not include the static asset binding. The deployed app is available at the live Worker URL.</p><p><a href="'+destination+'" target="_top" rel="noopener">Open Campus Waymark</a></p></body></html>',{status:200,headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+  const destination='https://campus-waymark.pages.dev/';
+  return new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open Campus Waymark</title><body style="font:16px system-ui,sans-serif;max-width:42rem;margin:12vh auto;padding:2rem;color:#20372e"><h1>Open the live Campus Waymark app</h1><p>Cloudflare’s dashboard preview does not include the static asset binding. Open the Campus Waymark site directly.</p><p><a href="'+destination+'" target="_top" rel="noopener">Open Campus Waymark</a></p></body></html>',{status:200,headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
 }
 function text(value:unknown,max:number,required=false) {
   if(typeof value!=='string')return required?null:'';
@@ -69,7 +71,7 @@ async function checkPassword(password:string,stored:string) {
   return difference===0;
 }
 function cookie(token:string,maxAge:number) {
-  return 'waymark_session='+token+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age='+maxAge;
+  return 'waymark_session='+token+'; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age='+maxAge;
 }
 function safeUser(row:UserRow) {
   let workspace:{entries:Entry[];readNoticeIds:string[]}={entries:[],readNoticeIds:[]};
@@ -79,13 +81,25 @@ function safeUser(row:UserRow) {
 async function currentUser(request:Request,env:Env) {
   const token=cookieValue(request,'waymark_session');
   if(!token||token.length>128)return null;
-  return env.DB.prepare("SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM sessions s JOIN users u ON u.id=s.user_id JOIN universities v ON v.id=u.university_id WHERE s.token_hash=? AND s.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND u.status='active'")
+  return env.DB.prepare("SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM sessions s JOIN users u ON u.id=s.user_id JOIN universities v ON v.id=u.university_id WHERE s.token_hash=? AND s.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND u.status='active' AND u.verification_status='verified'")
     .bind(await sha256(token)).first<UserRow>();
 }
 function validOrigin(request:Request,url:URL) {
   const origin=request.headers.get('Origin');
-  if(origin&&origin!==url.origin)return false;
-  return request.headers.get('Sec-Fetch-Site')!=='cross-site';
+  if(origin&&origin!==url.origin&&!frontendOrigins.has(origin))return false;
+  return request.headers.get('Sec-Fetch-Site')!=='cross-site'||(origin!==null&&frontendOrigins.has(origin));
+}
+function addCors(request:Request,url:URL,response:Response) {
+  const origin=request.headers.get('Origin');
+  if(!origin||origin!==url.origin&&!frontendOrigins.has(origin))return response;
+  const headers=new Headers(response.headers);
+  headers.set('Access-Control-Allow-Origin',origin);
+  headers.set('Access-Control-Allow-Credentials','true');
+  headers.set('Access-Control-Allow-Methods','GET, POST, PUT, PATCH, OPTIONS');
+  headers.set('Access-Control-Allow-Headers','Content-Type');
+  headers.set('Access-Control-Max-Age','600');
+  headers.append('Vary','Origin');
+  return new Response(response.body,{status:response.status,statusText:response.statusText,headers});
 }
 async function readBody(request:Request) {
   const length=Number(request.headers.get('Content-Length')||0);
@@ -102,6 +116,17 @@ async function rateAllowed(request:Request,env:Env,scope:string,subject:string,m
   const row=await env.DB.prepare('SELECT attempts FROM auth_attempts WHERE attempt_key=?').bind(key).first<{attempts:number}>();
   return (row?.attempts||0)<=max;
 }
+async function verifyTurnstile(request:Request,env:Env,token:string,action:string) {
+  if(!env.TURNSTILE_SECRET_KEY||!token)return {ok:false,unavailable:!env.TURNSTILE_SECRET_KEY};
+  try {
+    const response=await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret:env.TURNSTILE_SECRET_KEY,response:token,remoteip:request.headers.get('CF-Connecting-IP')||undefined,idempotency_key:crypto.randomUUID()})});
+    if(!response.ok)return {ok:false,unavailable:true};
+    const result=await response.json() as {success?:boolean;action?:string;hostname?:string};
+    const origin=request.headers.get('Origin');
+    const expectedHost=origin?new URL(origin).hostname:new URL(request.url).hostname;
+    return {ok:result.success===true&&result.action===action&&result.hostname===expectedHost,unavailable:false};
+  }catch{return {ok:false,unavailable:true}}
+}
 function validEntry(value:unknown):value is Entry {
   if(!value||typeof value!=='object'||Array.isArray(value))return false;
   const item=value as Record<string,unknown>;
@@ -116,6 +141,22 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
   if(url.pathname==='/api/status'&&request.method==='GET') {
     const result=await env.DB.prepare('SELECT 1 AS ready').all<{ready:number}>();
     return json({service:'Campus Waymark',database:result.results[0]?.ready===1});
+  }
+  if(url.pathname==='/api/config'&&request.method==='GET')return json({turnstileSiteKey:env.TURNSTILE_SITE_KEY||''});
+  if(url.pathname==='/api/auth/verification/check'&&request.method==='POST') {
+    if(!validOrigin(request,url))return json({error:'Cross-site request rejected'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const email=text(body.email,254,true)?.toLowerCase(),answer=text(body.securityAnswer,128,true),turnstileToken=text(body.turnstileToken,2048,true);
+    if(!email||!answer||!turnstileToken)return json({error:'Enter the email and private verification phrase, and complete the security check.'},400);
+    if(!await rateAllowed(request,env,'manual-verification',email,5))return json({error:'Too many verification attempts. Try again in 15 minutes.'},429);
+    const challenge=await verifyTurnstile(request,env,turnstileToken,'manual-check');
+    if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
+    const row=await env.DB.prepare("SELECT id,verification_status,security_question,security_answer_hash FROM users WHERE email=? AND status='active'").bind(email).first<{id:string;verification_status:string;security_question:string;security_answer_hash:string}>();
+    if(row&&row.verification_status==='pending'&&row.security_question===manualQuestion&&await checkPassword(answer.toLocaleLowerCase('en-US'),row.security_answer_hash)) {
+      await env.DB.prepare("UPDATE users SET security_question_passed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND verification_status='pending'").bind(row.id).run();
+      await env.DB.prepare("UPDATE manual_verification_requests SET reason='Security question passed; offline student review still required',submitted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id=? AND status='pending'").bind(row.id).run();
+    }
+    return json({verification:{status:'pending',message:'If the account details were correct, the manual review record was updated. An operator must still verify your student identity in person or through a trusted channel.'}},202);
   }
   if(url.pathname==='/api/catalog'&&request.method==='GET') {
     const university=url.searchParams.get('university')||'Obafemi Awolowo University';
@@ -135,32 +176,37 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
     const name=text(body.name,100,true);
     const password=typeof body.password==='string'?body.password:'';
     const faculty=text(body.faculty,160),department=text(body.department,160),level=text(body.level,40);
+    const securityQuestion=text(body.securityQuestion,160,true),securityAnswer=text(body.securityAnswer,128,true);
+    const turnstileToken=text(body.turnstileToken,2048,true);
     const university=text(body.university,160)||'Obafemi Awolowo University';
-    if(!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!name||faculty===null||department===null||level===null||password.length<12||password.length>128)
-      return json({error:'Enter your name, a valid email, faculty, department, level, and a password of 12–128 characters.'},400);
+    if(!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!name||faculty===null||department===null||level===null||password.length<12||password.length>128||securityQuestion!==manualQuestion||!securityAnswer||securityAnswer.length<12||!turnstileToken)
+      return json({error:'Enter your profile details, a password of 12–128 characters, a 12–128 character private verification phrase, and complete the security check.'},400);
     if(!await rateAllowed(request,env,'register',email,5))return json({error:'Too many registration attempts. Try again in 15 minutes.'},429);
+    const challenge=await verifyTurnstile(request,env,turnstileToken,'register');
+    if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
     const universityRow=await env.DB.prepare('SELECT id FROM universities WHERE name=?').bind(university).first<{id:string}>();
     if(!universityRow)return json({error:'This university is not available yet.'},400);
-    const userId=crypto.randomUUID(),token=base64url(crypto.getRandomValues(new Uint8Array(32)));
+    const userId=crypto.randomUUID();
     try{
-      await env.DB.prepare('INSERT INTO users(id,email,password_hash,name,faculty,department,level,university_id) VALUES(?,?,?,?,?,?,?,?)')
-        .bind(userId,email,await makePassword(password),name,faculty,department,level,universityRow.id).run();
-      await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days'))")
-        .bind(crypto.randomUUID(),userId,await sha256(token)).run();
-      const user=await env.DB.prepare('SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM users u JOIN universities v ON v.id=u.university_id WHERE u.id=?')
-        .bind(userId).first<UserRow>();
-      return json({user:user?safeUser(user):null},201,{'Set-Cookie':cookie(token,sessionDays*86400)});
+      await env.DB.prepare("INSERT INTO users(id,email,password_hash,name,faculty,department,level,university_id,verification_status,security_question,security_answer_hash,verified_at,verified_by) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,'','')")
+        .bind(userId,email,await makePassword(password),name,faculty,department,level,universityRow.id,securityQuestion,await makePassword(securityAnswer.toLocaleLowerCase('en-US'))).run();
+      await env.DB.prepare("INSERT INTO manual_verification_requests(id,user_id,university_id,reason) VALUES(?,?,?,'New student account')")
+        .bind(crypto.randomUUID(),userId,universityRow.id).run();
+      return json({verification:{status:'pending',message:'Your account is waiting for manual student verification. You can sign in after a Cloudflare administrator approves it.'}},202);
     }catch{return json({error:'An account with this email may already exist.'},409)}
   }
   if(url.pathname==='/api/auth/login'&&request.method==='POST') {
     let body:Record<string,unknown>;
     try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
-    const email=text(body.email,254,true)?.toLowerCase(),password=typeof body.password==='string'?body.password:'';
-    if(!email||!password||password.length>128)return json({error:'Enter your email and password.'},400);
+    const email=text(body.email,254,true)?.toLowerCase(),password=typeof body.password==='string'?body.password:'',turnstileToken=text(body.turnstileToken,2048,true);
+    if(!email||!password||password.length>128||!turnstileToken)return json({error:'Enter your email and password, and complete the security check.'},400);
     if(!await rateAllowed(request,env,'login',email,8))return json({error:'Too many sign-in attempts. Try again in 15 minutes.'},429);
-    const row=await env.DB.prepare("SELECT u.id,u.email,u.password_hash,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM users u JOIN universities v ON v.id=u.university_id WHERE u.email=? AND u.status='active'")
-      .bind(email).first<UserRow&{password_hash:string}>();
+    const challenge=await verifyTurnstile(request,env,turnstileToken,'login');
+    if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
+    const row=await env.DB.prepare("SELECT u.id,u.email,u.password_hash,u.name,u.faculty,u.department,u.level,u.university_id,u.verification_status,v.name AS university,u.workspace_data FROM users u JOIN universities v ON v.id=u.university_id WHERE u.email=? AND u.status='active'")
+      .bind(email).first<UserRow&{password_hash:string;verification_status:string}>();
     if(!row||!await checkPassword(password,row.password_hash))return json({error:'Email or password is incorrect.'},401);
+    if(row.verification_status!=='verified')return json({error:row.verification_status==='rejected'?'This account was not approved. Contact the Campus Waymark administrator.':'Your account is waiting for manual student verification.'},403);
     const token=base64url(crypto.getRandomValues(new Uint8Array(32)));
     await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days'))")
       .bind(crypto.randomUUID(),row.id,await sha256(token)).run();
@@ -174,6 +220,21 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
   const user=await currentUser(request,env);
   if(!user)return json({error:'Sign in required.'},401);
   if(url.pathname==='/api/me'&&request.method==='GET')return json({user:safeUser(user)});
+  if(url.pathname==='/api/auth/password/change'&&request.method==='POST') {
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const currentPassword=typeof body.currentPassword==='string'?body.currentPassword:'',newPassword=typeof body.newPassword==='string'?body.newPassword:'',turnstileToken=text(body.turnstileToken,2048,true);
+    if(!currentPassword||currentPassword.length>128||newPassword.length<12||newPassword.length>128||!turnstileToken)return json({error:'Enter the current password, a new password of 12–128 characters, and complete the security check.'},400);
+    if(!await rateAllowed(request,env,'password-change',user.id,5))return json({error:'Too many password attempts. Try again in 15 minutes.'},429);
+    const challenge=await verifyTurnstile(request,env,turnstileToken,'password-change');
+    if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
+    const record=await env.DB.prepare('SELECT password_hash FROM users WHERE id=? AND status=\'active\' AND verification_status=\'verified\'').bind(user.id).first<{password_hash:string}>();
+    if(!record||!await checkPassword(currentPassword,record.password_hash))return json({error:'Current password is incorrect.'},401);
+    if(currentPassword===newPassword)return json({error:'Choose a different new password.'},400);
+    const token=cookieValue(request,'waymark_session');
+    await env.DB.prepare("UPDATE users SET password_hash=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?").bind(await makePassword(newPassword),user.id).run();
+    await env.DB.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').bind(user.id,await sha256(token)).run();
+    return json({ok:true,message:'Password changed. Other sessions have been signed out.'});
+  }
   if(url.pathname==='/api/communities'&&request.method==='GET') {
     const rows=await env.DB.prepare("SELECT c.id,c.area,c.title,c.course_code,c.description,c.status,c.created_at,u.name AS creator,(SELECT COUNT(*) FROM community_memberships m WHERE m.community_id=c.id) AS member_count FROM communities c JOIN users u ON u.id=c.created_by WHERE c.university_id=? AND c.status='active' AND (?='' OR c.area=?) AND (?='' OR c.title LIKE ? OR c.course_code LIKE ?) ORDER BY c.created_at DESC LIMIT 100")
       .bind(user.university_id,url.searchParams.get('area')||'',url.searchParams.get('area')||'',(url.searchParams.get('q')||'').trim(),'%'+(url.searchParams.get('q')||'').trim()+'%','%'+(url.searchParams.get('q')||'').trim()+'%').all<Record<string,unknown>>();
@@ -260,6 +321,7 @@ export default {
   async fetch(request:Request,env:Env):Promise<Response> {
     const url=new URL(request.url);
     if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):previewPage();
-    try{return await routeApi(request,env,url)}catch{return json({error:'The request could not be completed.'},500)}
+    if(request.method==='OPTIONS')return validOrigin(request,url)?addCors(request,url,new Response(null,{status:204})):json({error:'Cross-site request rejected'},403);
+    try{return addCors(request,url,await routeApi(request,env,url))}catch{return addCors(request,url,json({error:'The request could not be completed.'},500))}
   }
 };

@@ -25,6 +25,7 @@ test('manual SQL preserves existing seed IDs and establishes catalog columns', (
 });
 test('account sessions persist workspaces and keep student records separate', async () => {
   const db=new DatabaseSync(':memory:');
+  const originalFetch=globalThis.fetch;
   try{
     db.exec(sql('01-create-catalog.sql'));
     db.exec(sql('02a-verification.sql'));
@@ -38,17 +39,43 @@ test('account sessions persist workspaces and keep student records separate', as
     db.exec(sql('03-seed-oau-links.sql'));
     db.exec(readFileSync(new URL('../worker/migrations/0003_accounts_workspace.sql',import.meta.url),'utf8'));
     db.exec(readFileSync(new URL('../worker/migrations/0004_communities_moderation.sql',import.meta.url),'utf8'));
+    db.exec(readFileSync(new URL('../worker/migrations/0005_manual_verification.sql',import.meta.url),'utf8'));
     const env={DB:{prepare(query:string){
       const statement=db.prepare(query);let values:unknown[]=[];
       return {bind(...args:unknown[]){values=args;return this;},async all(){return {results:statement.all(...values),success:true,meta:{changes:0}}},async first(){return statement.get(...values)||null},async run(){const result=statement.run(...values);return {results:[],success:true,meta:{changes:result.changes}}}};
-    }},ASSETS:{fetch:async()=>new Response('shell')}};
+    }},ASSETS:{fetch:async()=>new Response('shell')},TURNSTILE_SECRET_KEY:'test-secret'};
+    globalThis.fetch=async(input,init)=>{
+      if(String(input)==='https://challenges.cloudflare.com/turnstile/v0/siteverify'){
+        const payload=JSON.parse(String(init?.body||'{}')) as {response?:string};
+        const action=payload.response==='register-token'?'register':payload.response?.startsWith('manual-')?'manual-check':payload.response==='change-token'?'password-change':'login';
+        return Response.json({success:payload.response!=='forged-token',action,hostname:'app.test'});
+      }
+      return originalFetch(input,init);
+    };
     const send=(path:string,method:string,body?:unknown,cookieHeader='')=>worker.fetch(new Request('https://app.test'+path,{method,headers:{Origin:'https://app.test','Content-Type':'application/json','CF-Connecting-IP':'192.0.2.1',...(cookieHeader?{Cookie:cookieHeader}:{})},...(body?{body:JSON.stringify(body)}:{})}),env as never);
-    const registration=await send('/api/auth/register','POST',{name:'Student One',email:'one@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'200'});
-    assert.equal(registration.status,201);
-    assert.match(registration.headers.get('set-cookie')||'',/HttpOnly; Secure; SameSite=Lax/);
-    const registered=await registration.json() as {user:{id:string;entries:unknown[]}};
+    const securityQuestion='What private phrase did you choose for manual student verification?';
+    assert.equal((await send('/api/auth/register','POST',{name:'Student One',email:'one@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'200',securityQuestion,securityAnswer:'a private phrase only I know',turnstileToken:'forged-token'})).status,403);
+    const registration=await send('/api/auth/register','POST',{name:'Student One',email:'one@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'200',securityQuestion,securityAnswer:'a private phrase only I know',turnstileToken:'register-token'});
+    assert.equal(registration.status,202);
+    assert.equal(registration.headers.get('set-cookie'),null);
+    const pending=await db.prepare("SELECT verification_status,security_question,security_answer_hash,security_question_passed_at FROM users WHERE email='one@example.test'").get() as {verification_status:string;security_question:string;security_answer_hash:string;security_question_passed_at:string};
+    assert.equal(pending.verification_status,'pending');
+    assert.notEqual(pending.security_answer_hash,'a private phrase only I know');
+    assert.equal((await send('/api/auth/login','POST',{email:'one@example.test',password:'correct horse battery staple',turnstileToken:'login-token'})).status,403);
+    await send('/api/auth/verification/check','POST',{email:'one@example.test',securityQuestion,securityAnswer:'not the saved private phrase',turnstileToken:'manual-wrong-token'});
+    const wrongAnswer=await db.prepare("SELECT security_question_passed_at FROM users WHERE email='one@example.test'").get() as {security_question_passed_at:string};
+    assert.equal(wrongAnswer.security_question_passed_at,'');
+    await send('/api/auth/verification/check','POST',{email:'one@example.test',securityQuestion,securityAnswer:'a private phrase only I know',turnstileToken:'manual-token'});
+    const checked=await db.prepare("SELECT security_question_passed_at FROM users WHERE email='one@example.test'").get() as {security_question_passed_at:string};
+    assert.ok(checked.security_question_passed_at);
+    db.prepare("UPDATE users SET verification_status='verified',verified_by='manual-test',verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email='one@example.test'").run();
+    db.prepare("UPDATE manual_verification_requests SET status='approved',reviewed_by='manual-test',reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id=(SELECT id FROM users WHERE email='one@example.test')").run();
+    const login=await send('/api/auth/login','POST',{email:'one@example.test',password:'correct horse battery staple',turnstileToken:'login-token'});
+    assert.equal(login.status,200);
+    assert.match(login.headers.get('set-cookie')||'',/HttpOnly; Secure; SameSite=None; Partitioned/);
+    const registered=await login.json() as {user:{id:string;entries:unknown[]}};
     assert.equal(registered.user.entries.length,0);
-    const cookieHeader=(registration.headers.get('set-cookie')||'').split(';')[0];
+    const cookieHeader=(login.headers.get('set-cookie')||'').split(';')[0];
     const createdCommunity=await send('/api/communities','POST',{area:'course',title:'PHY 201 study group',courseCode:'PHY 201',description:'Weekly revision'},cookieHeader);
     assert.equal(createdCommunity.status,201);
     const community=await createdCommunity.json() as {id:string};
@@ -71,5 +98,16 @@ test('account sessions persist workspaces and keep student records separate', as
     const logout=await send('/api/auth/logout','POST',{},cookieHeader);
     assert.equal(logout.status,200);
     assert.equal((await send('/api/workspace','GET',undefined,cookieHeader)).status,401);
-  }finally{db.close()}
+    const secondLogin=await send('/api/auth/login','POST',{email:'one@example.test',password:'correct horse battery staple',turnstileToken:'login-token'});
+    const secondCookie=(secondLogin.headers.get('set-cookie')||'').split(';')[0];
+    assert.equal((await send('/api/auth/password/change','POST',{currentPassword:'correct horse battery staple',newPassword:'different horse battery staple',turnstileToken:'change-token'},secondCookie)).status,200);
+    assert.equal((await send('/api/auth/login','POST',{email:'one@example.test',password:'correct horse battery staple',turnstileToken:'login-token'})).status,401);
+    assert.equal((await send('/api/auth/login','POST',{email:'one@example.test',password:'different horse battery staple',turnstileToken:'login-token'})).status,200);
+    const cors=await worker.fetch(new Request('https://api.test/api/status',{headers:{Origin:'https://campus-waymark.pages.dev','Sec-Fetch-Site':'cross-site'}}),env as never);
+    assert.equal(cors.headers.get('access-control-allow-origin'),'https://campus-waymark.pages.dev');
+    assert.equal(cors.headers.get('access-control-allow-credentials'),'true');
+    const preflight=await worker.fetch(new Request('https://api.test/api/auth/login',{method:'OPTIONS',headers:{Origin:'https://dewebcore.github.io','Sec-Fetch-Site':'cross-site'} }),env as never);
+    assert.equal(preflight.status,204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'),'https://dewebcore.github.io');
+  }finally{globalThis.fetch=originalFetch;db.close()}
 });

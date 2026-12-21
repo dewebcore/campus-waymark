@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { actionItems, areas, financePeriodEntries, financeSummary, initialWorkspace, localDate, makeEntry, money, spendingBreakdown, type Area, type Entry, type Workspace } from './model';
 import { catalogEntry, relevantCatalog, type CatalogRecord } from './catalog';
@@ -7,6 +7,8 @@ import './style.css';
 
 type Page = 'overview' | Area | 'profile';
 type AccountUser = {id:string;email:string;name:string;faculty:string;department:string;level:string;university:string};
+type TurnstileWidget = {render:(element:HTMLElement,options:{sitekey:string;action:string;callback:(token:string)=>void;'expired-callback':()=>void;'error-callback':()=>void})=>string;remove:(id:string)=>void};
+declare global { interface Window { turnstile?:TurnstileWidget } }
 const names: Record<Page,string> = { overview:'Overview',academic:'Academics',finance:'Finance',campus:'Campus guide',onboarding:'Fresher guide',community:'Community',opportunities:'Opportunities',announcements:'Announcements',actions:'Action centre',profile:'Profile & settings' };
 const paths: Record<Page,React.ReactNode> = {
  overview:<><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="3" y="14" width="8" height="7" rx="2"/><rect x="14" y="11" width="7" height="10" rx="2"/></>,
@@ -39,6 +41,14 @@ const blankCategory: Record<Area,string[]> = {
  onboarding:['Personal checklist'],community:['Study group','Question','Discussion','Resource','Reply'],opportunities:['Scholarship','Internship','Training','Event','Other'],announcements:['Personal note'],actions:['Task','Reminder']
 };
 const storageKey = 'campus-waymark-workspace-v1';
+const manualQuestion = 'What private phrase did you choose for manual student verification?';
+const workerApiOrigin = 'https://campus-waymark-server.dewebcore.workers.dev';
+function getApiOrigin() {
+ const configured=String(import.meta.env.VITE_API_URL||'').replace(/\/$/,'');
+ if(configured)return configured;
+ if(window.location.hostname==='dewebcore.github.io'||window.location.hostname==='campus-waymark.pages.dev')return workerApiOrigin;
+ return window.location.origin;
+}
 function load(): Workspace { try { const raw=localStorage.getItem(storageKey); if(raw) { const parsed=JSON.parse(raw); if(parsed.profile && Array.isArray(parsed.entries)) return parsed; } } catch {} return structuredClone(initialWorkspace); }
 function App() {
  const [workspace,setWorkspace]=useState<Workspace>(load);
@@ -55,7 +65,7 @@ function App() {
  const [connection,setConnection]=useState('Local workspace');
  const [nextOffset,setNextOffset]=useState<number|null>(null);
  const [loadingCatalog,setLoadingCatalog]=useState(false);
- const apiBase=String(import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/,'');
+ const apiBase=getApiOrigin();
  useEffect(()=>{
   let current=true;
   fetch(apiBase+'/api/me',{credentials:'include'}).then(async response=>{
@@ -85,7 +95,7 @@ function App() {
  },[account,accountReady,workspace]);
  useEffect(()=>{try {localStorage.setItem(storageKey,JSON.stringify(workspace));} catch {setNotice('Storage is unavailable. Changes may not persist.');}},[workspace]);
  const catalogUrl=(offset:number)=>{
-  const base=String(import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/,'');
+  const base=getApiOrigin();
   const params=new URLSearchParams({university:workspace.profile.university,offset:String(offset),q:query});
   if (areas.includes(page as Area)) params.set('area',page);
   return base+'/api/catalog?'+params;
@@ -175,6 +185,7 @@ function App() {
  }} onLogout={async()=>{
   await fetch(apiBase+'/api/auth/logout',{method:'POST',credentials:'include'});setAccount(null);setNotice('You are signed out. This browser keeps its local workspace.');
  }}/>
+ {account&&<PasswordChangeForm apiBase={apiBase}/>}
  <ProfileForm profile={workspace.profile} lockedUniversity={!!account} onSave={profile=>{setWorkspace(w=>({...w,profile}));setNotice('Profile saved.')}}/></>:
  <><div className="eyebrow">STUDENT WORKSPACE</div><div className="page-title"><h1>{names[page]}</h1><button className="primary" onClick={()=>add(page)}>+ Add entry</button></div>
  <p className="sub">{descriptions[page]}</p>
@@ -240,34 +251,57 @@ function CommunityThread({apiBase,postId,active}:{apiBase:string;postId:string;a
  const submit=async(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget;const content=String(new FormData(form).get('content')||'');const r=await fetch(apiBase+'/api/posts/'+postId+'/comments',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({content})});const data=await r.json() as {error?:string};if(!r.ok){setError(data.error||'Unable to post comment.');return}form.reset();try{await load();setError('')}catch(err){setError(err instanceof Error?err.message:'Unable to refresh comments.')}};
  return <div className="community-thread"><button className="text-button" onClick={()=>void toggle()}>{open?'Hide':'View'} comments</button>{error&&<p className="meta" role="status">{error}</p>}{open&&<>{items.map(c=><p className="community-comment" key={c.id}><strong>{c.author}</strong> {c.content}</p>)}{active&&<form onSubmit={e=>void submit(e)}><label className="sr-only" htmlFor={'comment-'+postId}>Write a comment</label><input id={'comment-'+postId} name="content" required maxLength={4000} placeholder="Write a comment"/><button className="text-button">Reply</button></form>}</>}</div>;
 }
+function TurnstileChallenge({apiBase,action,onToken}:{apiBase:string;action:'login'|'register'|'manual-check'|'password-change';onToken:(token:string)=>void}) {
+ const host=useRef<HTMLDivElement>(null),[siteKey,setSiteKey]=useState(''),[error,setError]=useState('');
+ useEffect(()=>{let alive=true;fetch(apiBase+'/api/config').then(r=>r.json()).then(data=>{if(alive)setSiteKey(String((data as {turnstileSiteKey?:string}).turnstileSiteKey||''))}).catch(()=>{if(alive)setError('Security check configuration could not load.')});return()=>{alive=false}},[apiBase]);
+ useEffect(()=>{
+  if(!siteKey||!host.current)return;let widgetId:string|undefined,script=document.querySelector<HTMLScriptElement>('script[data-waymark-turnstile]'),created=false;
+  const render=()=>{if(window.turnstile&&host.current){widgetId=window.turnstile.render(host.current,{sitekey:siteKey,action,callback:onToken,'expired-callback':()=>onToken(''),'error-callback':()=>{onToken('');setError('Security check failed to load. Refresh and try again.')}})}};
+  if(window.turnstile)render();else if(script){script.addEventListener('load',render)}else{script=document.createElement('script');script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';script.async=true;script.defer=true;script.dataset.waymarkTurnstile='true';script.addEventListener('load',render);script.addEventListener('error',()=>setError('Cloudflare security check could not load.'));document.head.appendChild(script);created=true}
+  return()=>{if(script)script.removeEventListener('load',render);if(widgetId&&window.turnstile)window.turnstile.remove(widgetId);if(created&&script&&!window.turnstile)script.remove()};
+ },[siteKey,action,onToken]);
+ return <div className="turnstile-box"><div ref={host}/>{!siteKey&&!error&&<span className="meta">Loading Cloudflare security check…</span>}{error&&<span className="meta" role="status">{error}</span>}</div>;
+}
 function AccountPanel({account,profile,onAuthenticated,onLogout}:{account:AccountUser|null;profile:Workspace['profile'];onAuthenticated:(user:AccountUser&{entries:Entry[];readNoticeIds:string[]})=>void;onLogout:()=>Promise<void>}) {
- const [mode,setMode]=useState<'login'|'register'>('login');
- const [error,setError]=useState('');
- const [busy,setBusy]=useState(false);
+ const [mode,setMode]=useState<'login'|'register'|'verify'>('login'),[error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[token,setToken]=useState(''),[challengeVersion,setChallengeVersion]=useState(0);
+ const apiBase=getApiOrigin();
  if(account)return <section className="panel account-card"><div><span className="pill">Signed in</span><h2>{account.name}</h2><p>{account.email}</p><p className="meta">{account.university} · {account.department||'Department not set'}</p></div><button className="danger" onClick={()=>void onLogout()}>Sign out</button></section>;
  const submit=async(event:React.FormEvent<HTMLFormElement>)=>{
-  event.preventDefault();setBusy(true);setError('');
-  const form=new FormData(event.currentTarget);
-  const payload:Record<string,string>={email:String(form.get('email')||''),password:String(form.get('password')||'')};
-  if(mode==='register')Object.assign(payload,{name:String(form.get('name')||''),faculty:String(form.get('faculty')||''),department:String(form.get('department')||''),level:String(form.get('level')||''),university:profile.university});
+  event.preventDefault();setBusy(true);setError('');setMessage('');const form=new FormData(event.currentTarget),email=String(form.get('email')||'');
+  if(!token){setError('Complete the Cloudflare security check first.');setBusy(false);return}
+  const payload:Record<string,string>={email,turnstileToken:token};
+  let endpoint='login';
+  if(mode==='login')payload.password=String(form.get('password')||'');
+  if(mode==='register'){endpoint='register';Object.assign(payload,{password:String(form.get('password')||''),name:String(form.get('name')||''),faculty:String(form.get('faculty')||''),department:String(form.get('department')||''),level:String(form.get('level')||''),university:profile.university,securityQuestion:manualQuestion,securityAnswer:String(form.get('securityAnswer')||'')})}
+  if(mode==='verify'){endpoint='verification/check';Object.assign(payload,{securityQuestion:manualQuestion,securityAnswer:String(form.get('securityAnswer')||'')})}
   try{
-   const response=await fetch(String(import.meta.env.VITE_API_URL||window.location.origin).replace(/\/$/,'')+'/api/auth/'+(mode==='login'?'login':'register'),{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-   const result=await response.json() as {user?:AccountUser&{entries:Entry[];readNoticeIds:string[]};error?:string};
-   if(!response.ok||!result.user)throw Error(result.error||'Unable to sign in.');
-   onAuthenticated(result.user);
+   const response=await fetch(apiBase+'/api/auth/'+endpoint,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+   const result=await response.json() as {user?:AccountUser&{entries:Entry[];readNoticeIds:string[]};verification?:{message:string};error?:string};
+   if(mode==='register'&&response.status===202&&result.verification){setMessage(result.verification.message);setMode('verify');return}
+   if(mode==='verify'&&response.status===202&&result.verification){setMessage(result.verification.message);return}
+   if(!response.ok||!result.user)throw Error(result.error||'Unable to sign in.');onAuthenticated(result.user);
   }catch(e){setError(e instanceof Error?e.message:'Account service unavailable.');}
-  finally{setBusy(false);}
+  finally{setBusy(false);setToken('');setChallengeVersion(v=>v+1);}
  };
- return <section className="panel account-panel"><div className="panel-head"><h2>{mode==='login'?'Sign in':'Create your student account'}</h2><span className="meta">Private planner sync</span></div>
+ const challengeAction=mode==='verify'?'manual-check':mode;
+ return <section className="panel account-panel"><div className="panel-head"><h2>{mode==='login'?'Sign in':mode==='register'?'Create your student account':'Manual verification check'}</h2><span className="meta">Private planner sync</span></div>
  <form className="form" onSubmit={submit}>
  {mode==='register'&&<><label>Full name<input name="name" required maxLength={100}/></label><label>Faculty<input name="faculty" required maxLength={160} defaultValue={profile.faculty}/></label><label>Department<input name="department" required maxLength={160} defaultValue={profile.department}/></label><label>Academic level<input name="level" required maxLength={40} defaultValue={profile.level}/></label></>}
  <label>Email<input name="email" type="email" autoComplete="email" required maxLength={254}/></label>
- <label>Password<input name="password" type="password" autoComplete={mode==='login'?'current-password':'new-password'} required minLength={mode==='register'?12:1} maxLength={128}/>{mode==='register'&&<span className="meta">Use at least 12 characters.</span>}</label>
- {error&&<div className="notice" role="alert">{error}</div>}
- <button className="primary" disabled={busy}>{busy?'Working…':mode==='login'?'Sign in':'Create account'}</button>
- <button className="text-button" type="button" onClick={()=>{setError('');setMode(mode==='login'?'register':'login')}}>{mode==='login'?'New here? Create an account':'Already have an account? Sign in'}</button>
- <p className="meta">Use a personal device. Account recovery by email is not available yet.</p>
+ {mode!=='verify'&&<label>Password<input name="password" type="password" autoComplete={mode==='login'?'current-password':'new-password'} required minLength={mode==='register'?12:1} maxLength={128}/>{mode==='register'&&<span className="meta">Use at least 12 characters.</span>}</label>}
+ {mode!=='login'&&<label>{manualQuestion}<input name="securityAnswer" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use a unique phrase, not a biographical fact. It is hashed and used only as one manual review signal; it cannot approve or unlock an account.</span></label>}
+ <TurnstileChallenge key={mode+challengeVersion} apiBase={apiBase} action={challengeAction} onToken={setToken}/>
+ {message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}
+ <button className="primary" disabled={busy||!token}>{busy?'Working…':mode==='login'?'Sign in':mode==='register'?'Submit for manual review':'Check verification details'}</button>
+ <button className="text-button" type="button" onClick={()=>{setError('');setMessage('');setToken('');setMode(mode==='login'?'register':'login')}}>{mode==='login'?'New here? Create an account':'Back to sign in'}</button>
+ {mode==='login'&&<button className="text-button" type="button" onClick={()=>{setError('');setMessage('');setMode('verify')}}>Check manual verification</button>}
+ <p className="meta">Registration requires a manual student check. Email delivery and automated password recovery are not used.</p>
  </form></section>;
+}
+function PasswordChangeForm({apiBase}:{apiBase:string}) {
+ const [token,setToken]=useState(''),[version,setVersion]=useState(0),[message,setMessage]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+ const submit=async(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget;if(!token){setError('Complete the Cloudflare security check first.');return}const values=new FormData(form);setBusy(true);setError('');setMessage('');try{const response=await fetch(apiBase+'/api/auth/password/change',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({currentPassword:values.get('currentPassword'),newPassword:values.get('newPassword'),turnstileToken:token})});const data=await response.json() as {error?:string;message?:string};if(!response.ok)throw Error(data.error||'Unable to change password.');setMessage(data.message||'Password changed.');form.reset()}catch(err){setError(err instanceof Error?err.message:'Unable to change password.')}finally{setToken('');setVersion(v=>v+1);setBusy(false)}};
+ return <section className="panel account-panel"><div className="panel-head"><h2>Password</h2><span className="meta">Change your account password</span></div><form className="form" onSubmit={submit}><label>Current password<input name="currentPassword" type="password" autoComplete="current-password" required maxLength={128}/></label><label>New password<input name="newPassword" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use at least 12 characters.</span></label><TurnstileChallenge key={version} apiBase={apiBase} action="password-change" onToken={setToken}/>{message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}<button className="primary" disabled={busy||!token}>{busy?'Working…':'Change password'}</button></form></section>;
 }
 function ProfileForm({profile,lockedUniversity,onSave}:{profile:Workspace['profile'];lockedUniversity:boolean;onSave:(p:Workspace['profile'])=>void}) {
  const [draft,setDraft]=useState(profile);
@@ -298,5 +332,5 @@ function EntryEditor({entry,onSave,onClose,onRemove,existing}:{entry:Entry;onSav
 }
 createRoot(document.getElementById('root')!).render(<App/>);
 
-if (import.meta.env.PROD && 'serviceWorker' in navigator) window.addEventListener('load', () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); });
+if (import.meta.env.PROD && 'serviceWorker' in navigator) window.addEventListener('load', () => { navigator.serviceWorker.register(import.meta.env.BASE_URL+'sw.js',{scope:import.meta.env.BASE_URL}).catch(() => {}); });
 

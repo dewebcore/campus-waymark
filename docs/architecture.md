@@ -4,7 +4,7 @@
 
 The React client uses a local workspace model for academic schedules and assessments, personal finance tracking, onboarding, opportunity tracking, campus saves and action items. Browser local storage supports signed-out use. When signed in, the client syncs the workspace through the Worker and stores each account's JSON workspace on its own user record. Workspace writes are validated and scoped to the authenticated user and university.
 
-The Worker serves the frontend assets, published institutional catalog, account routes and university-scoped community routes. D1 stores accounts, session token hashes, catalog content, communities, memberships, posts, comments, reports, administrative role assignments, audit records, notifications and payment state. Queries use prepared statements. The registration and login endpoints use password hashing, secure session cookies and attempt throttling.
+The Worker serves the frontend assets, published institutional catalog, account routes and university-scoped community routes. D1 stores accounts, session token hashes, catalog content, communities, memberships, posts, comments, reports, administrative role assignments, audit records, notifications, payment state and manual verification requests. Queries use prepared statements. Registration, login and password changes require server-validated Turnstile tokens. New accounts stay pending for an operator's offline student check.
 
 ## University content and provenance
 
@@ -22,4 +22,4 @@ The web manifest and service worker make the app installable and cache its built
 
 ## Remaining integration boundary
 
-The application does not yet deliver email verification or password recovery messages, configure Turnstile, bootstrap a trusted administrator, or provide a complete administrative dashboard. Those workflows need an email and Cloudflare configuration. University portal access and private institutional systems are not used. A release owner must inspect and apply the migrations against the actual D1 state before deploying the new API.
+Email delivery is not configured. Account approval and password recovery use manual Cloudflare D1 procedures documented in operations.md. Security questions are treated as manual review signals and cannot approve accounts or reset passwords alone. The application does not yet provide a complete administrative dashboard or live payment processing. University portal access and private institutional systems are not used.

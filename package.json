@@ -8,6 +8,7 @@
     "preview": "vite preview --configLoader runner",
     "dev:preview": "npm run build && vite preview --configLoader runner",
     "build": "tsc -b && vite build --configLoader runner",
+    "build:github-pages": "tsc -b && vite build --configLoader runner --base=/campus-waymark/",
     "typecheck": "tsc -b --pretty false",
     "test": "node --experimental-strip-types --test tests/model.test.ts tests/deployment.test.ts",
     "worker:dev": "npm run build && wrangler dev --config worker/wrangler.jsonc"
