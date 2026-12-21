@@ -276,7 +276,7 @@ function App() {
 const descriptions: Record<Area,string> = {
  academic:'Organise courses, lectures, assessments, resources and important dates.',
  finance:'Track your own budgets, expenses and obligations. Figures are personal estimates.',
- campus:'Save locations and directions with their source for future reference.',
+ campus:'Explore the map configured for your university, browse available campus information, and save useful places to your workspace.',
  onboarding:'Track your personal onboarding tasks. Confirm formal requirements with the university.',
  community:'Join course, faculty, department and study group communities at your university and take part in discussions.',
  opportunities:'Save opportunities and track deadlines using their original sources.',

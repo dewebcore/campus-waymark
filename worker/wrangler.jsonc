@@ -3,6 +3,7 @@
   "main": "index.ts",
   "compatibility_date": "2026-12-20",
   "preview_urls": false,
+  "observability": { "enabled": true, "head_sampling_rate": 1, "redact_query_string": true, "logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true, "persist": true }, "traces": { "enabled": true, "head_sampling_rate": 0.05, "persist": true } },
   "vars": { "TURNSTILE_SITE_KEY": "0x4AAAAAAG5CPttUapI_ePa8", "PAYSTACK_MODE": "test", "PAYMENT_ITEMS": "[]" },
   "assets": { "directory": "../dist", "binding": "ASSETS", "run_worker_first": ["/api/*"], "not_found_handling": "single-page-application" },
   "d1_databases": [

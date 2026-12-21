@@ -394,6 +394,6 @@ export default {
     const url=new URL(request.url);
     if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):previewPage();
     if(request.method==='OPTIONS')return validOrigin(request,url)?addCors(request,url,new Response(null,{status:204})):json({error:'Cross-site request rejected'},403);
-    try{return addCors(request,url,await routeApi(request,env,url,defer))}catch{return addCors(request,url,json({error:'The request could not be completed.'},500))}
+    try{return addCors(request,url,await routeApi(request,env,url,defer))}catch(error){const requestId=crypto.randomUUID();console.error(JSON.stringify({event:'worker_request_failed',requestId,method:request.method,errorName:error instanceof Error?error.name:'UnknownError'}));return addCors(request,url,json({error:'The request could not be completed.',requestId},500,{'X-Request-ID':requestId}))}
   }
 };

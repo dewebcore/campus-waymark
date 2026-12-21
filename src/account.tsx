@@ -99,7 +99,8 @@ export function PaymentsPanel({apiBase,signedIn}:{apiBase:string;signedIn:boolea
     else load().catch(()=>{});
   },[signedIn]);
   if(!signedIn)return paymentReturn?<div className="notice" role="status">Sign in to see the result of your payment.</div>:null;
-  if(!data||!data.enabled&&!data.payments.length)return <>{status}</>;
+  if(!data)return <>{status}</>;
+  if(!data.enabled&&!data.payments.length)return <section className="panel account-panel"><h3>Payments</h3><p className="meta">Payment options have not been configured by your university yet.</p>{status}</section>;
   const start=(itemId:string)=>run(async()=>{const d=await api<{checkoutUrl:string}>(apiBase+'/api/payments',{itemId});window.location.assign(d.checkoutUrl);return 'Opening Paystack…'});
   return <section className="panel directory-list"><div className="panel-head"><h3>Payments</h3>{data.testMode&&<span className="pill">Test mode</span>}</div>{status}
     {data.items.map(item=><div className="quick" key={item.id}><strong>{item.label}</strong><button className="primary" aria-busy={busy} disabled={busy} onClick={()=>void start(item.id)}>Pay {amount(item.amountMinor,item.currency)}</button></div>)}
