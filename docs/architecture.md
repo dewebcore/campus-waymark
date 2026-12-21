@@ -8,7 +8,7 @@ The Worker serves the frontend assets, a database-driven list of provisioned uni
 
 ## University content and provenance
 
-Catalog rows carry a source, verification label, status, publication timestamp, targeting fields and optional editorial attribution. Public catalog reads include only `Published` rows. The UI keeps local personal entries separate from catalog results. The bundled OAU directory is an attributed list of public names and links. It does not claim surveyed map coordinates or verified walking directions.
+Catalog rows carry a source, verification label, status, publication timestamp, targeting fields and optional editorial attribution. Public catalog reads include only `Published` rows. The UI keeps local personal entries separate from catalog results. The OAU Campus guide includes an interactive OpenStreetMap embed centered on the campus and an attributed OAU directory. Map buildings and paths come from community-maintained OpenStreetMap data and are not independently verified by the university. No walking-route or accessibility guarantee is made; other university tenants need their own reviewed map configuration.
 
 Community content is limited to the account's university. A student joins before posting or commenting. Reports record the reporter, target and reason. Moderator actions require a matching university role (or a platform role) and write an audit entry. The operator console provides tenant-scoped student review, report handling, catalog submission and publication, tenant provisioning, and scoped operator assignment. The first platform administrator still requires a trusted D1 bootstrap.
 

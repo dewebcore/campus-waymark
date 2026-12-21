@@ -10,7 +10,7 @@
     "build": "tsc -b && vite build --configLoader runner",
     "build:github-pages": "tsc -b && vite build --configLoader runner --base=/campus-waymark/",
     "typecheck": "tsc -b --pretty false",
-    "test": "node --experimental-strip-types --test tests/model.test.ts tests/deployment.test.ts",
+    "test": "node --experimental-strip-types --test tests/model.test.ts tests/deployment.test.ts tests/release.test.ts",
     "worker:dev": "npm run build && wrangler dev --config worker/wrangler.jsonc"
   },
   "dependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" },

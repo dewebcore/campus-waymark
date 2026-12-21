@@ -1,4 +1,7 @@
 import type { CatalogRecord } from '../src/catalog';
+import { claimOwner } from './bootstrap.ts';
+import { emailConfigured, recoveryAccountRoute, recoveryPublicRoute, type Defer } from './recovery.ts';
+import { paymentRoute, paystackWebhook } from './payments.ts';
 
 type Area = 'academic' | 'finance' | 'campus' | 'onboarding' | 'community' | 'opportunities' | 'announcements' | 'actions';
 type Entry = { id:string; area:Area; title:string; detail:string; date:string; category:string; status:string; amount:number; source:string; [key:string]:unknown };
@@ -11,7 +14,7 @@ interface Statement {
 }
 interface Database { prepare(sql:string):Statement; batch<T=unknown>(statements:Statement[]):Promise<D1Result<T>[]> }
 interface Assets { fetch(request:Request):Promise<Response> }
-interface Env { DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string }
+interface Env { DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string; PAYSTACK_MODE?:string; PAYSTACK_SECRET_KEY?:string; PAYSTACK_WEBHOOK_SECRET?:string; PAYMENT_ITEMS?:string; EMAIL_RELAY_URL?:string; EMAIL_RELAY_TOKEN?:string; OWNER_BOOTSTRAP_SECRET?:string; OWNER_BOOTSTRAP_ALLOW_PENDING?:string }
 type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string;roles?:string[]};
 const areas = new Set<Area>(['academic','finance','campus','onboarding','community','opportunities','announcements','actions']);
 const manualQuestion='What private phrase did you choose for manual student verification?';
@@ -54,16 +57,16 @@ async function passwordHash(password:string,salt:string) {
   const padded=salt.replaceAll('-','+').replaceAll('_','/');
   const raw=atob(padded+'='.repeat((4-padded.length%4)%4));
   const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveBits']);
-  const bits=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:Uint8Array.from(raw,c=>c.charCodeAt(0)),iterations:210000},key,256);
+  const bits=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:Uint8Array.from(raw,c=>c.charCodeAt(0)),iterations:100000},key,256);
   return base64url(new Uint8Array(bits));
 }
 async function makePassword(password:string) {
   const salt=base64url(crypto.getRandomValues(new Uint8Array(16)));
-  return 'pbkdf2-sha256$210000$'+salt+'$'+await passwordHash(password,salt);
+  return 'pbkdf2-sha256$100000$'+salt+'$'+await passwordHash(password,salt);
 }
 async function checkPassword(password:string,stored:string) {
   const [algorithm,rounds,salt,expected]=stored.split('$');
-  if(algorithm!=='pbkdf2-sha256'||rounds!=='210000'||!salt||!expected)return false;
+  if(algorithm!=='pbkdf2-sha256'||rounds!=='100000'||!salt||!expected)return false;
   const actual=await passwordHash(password,salt);
   const a=new TextEncoder().encode(actual),b=new TextEncoder().encode(expected);
   if(a.length!==b.length)return false;
@@ -154,14 +157,15 @@ function validEntry(value:unknown):value is Entry {
     typeof item.amount==='number'&&Number.isFinite(item.amount)&&item.amount>=0&&item.amount<=1e12&&
     typeof item.source==='string'&&item.source.length<=2000;
 }
-async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
+async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Response> {
+  if(url.pathname==='/api/payments/webhook/paystack'&&request.method==='POST')return paystackWebhook(request,env);
   if(url.pathname==='/api/status'&&request.method==='GET') {
     const result=await env.DB.prepare('SELECT 1 AS ready').all<{ready:number}>();
     return json({service:'Campus Waymark',database:result.results[0]?.ready===1});
   }
-  if(url.pathname==='/api/config'&&request.method==='GET')return json({turnstileSiteKey:env.TURNSTILE_SITE_KEY||''});
+  if(url.pathname==='/api/config'&&request.method==='GET')return json({turnstileSiteKey:env.TURNSTILE_SITE_KEY||'',emailRecovery:emailConfigured(env)});
   if(url.pathname==='/api/universities'&&request.method==='GET') {
-    const result=await env.DB.prepare('SELECT id,name,slug FROM universities ORDER BY name COLLATE NOCASE LIMIT 200').all<{id:string;name:string;slug:string}>();
+    const result=await env.DB.prepare('SELECT id,name,slug,map_center_lat,map_center_lon,map_zoom,map_center_status,map_center_source FROM universities ORDER BY name COLLATE NOCASE LIMIT 200').all<Record<string,unknown>>();
     return json({items:result.results});
   }
   if(url.pathname==='/api/auth/verification/check'&&request.method==='POST') {
@@ -190,6 +194,9 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
     return json({items:result.results.slice(0,limit),nextOffset:result.results.length>limit?offset+limit:null});
   }
   if(!validOrigin(request,url))return json({error:'Cross-site request rejected'},403);
+  if(request.method!=='GET'&&/^\/api\/(auth\/recovery|auth\/email|bootstrap|payments|admin)(\/|$)/.test(url.pathname)&&!request.headers.get('Origin'))return json({error:'Cross-site request rejected'},403);
+  if(url.pathname==='/api/bootstrap/claim'&&request.method==='POST')return claimOwner(request,env);
+  const publicRecovery=await recoveryPublicRoute(request,env,url,defer);if(publicRecovery)return publicRecovery;
   if(url.pathname==='/api/auth/register'&&request.method==='POST') {
     let body:Record<string,unknown>;
     try{body=await readBody(request)}catch(e){return json({error:e instanceof Error&&e.message==='payload-too-large'?'Request too large':'Invalid request body'},400)}
@@ -241,6 +248,7 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
   }
   const user=await currentUser(request,env);
   if(!user)return json({error:'Sign in required.'},401);
+  const extra=await recoveryAccountRoute(request,env,url,user)||await paymentRoute(request,env,url,user);if(extra)return extra;
   if(url.pathname==='/api/me'&&request.method==='GET')return json({user:safeUser(user)});
   if(url.pathname==='/api/admin/verification'&&request.method==='GET') {
     if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
@@ -302,6 +310,18 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
     try{await env.DB.prepare('INSERT INTO universities(id,name,slug) VALUES(?,?,?)').bind(id,name,slug).run()}catch{return json({error:'That university name or slug is already in use.'},409)}
     await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,NULL,?,?,?,?,?)').bind(crypto.randomUUID(),user.id,'university_provisioned','university',id,JSON.stringify({name,slug})).run();
     return json({id,name,slug},201);
+  }
+  if(url.pathname==='/api/admin/universities/map'&&request.method==='PUT') {
+    if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const platform=hasRole(user,['platform_admin']),university=platform?text(body.university,160,true):user.university;
+    const latitude=typeof body.latitude==='number'?body.latitude:Number.NaN,longitude=typeof body.longitude==='number'?body.longitude:Number.NaN,zoom=typeof body.zoom==='number'?body.zoom:15,verified=body.institutionVerified===true,source=text(body.source,2000);
+    if(!university||!Number.isFinite(latitude)||latitude < -90||latitude>90||!Number.isFinite(longitude)||longitude < -180||longitude>180||!Number.isInteger(zoom)||zoom<10||zoom>18||source===null||(verified&&!/^https:\/\//i.test(source)))return json({error:'Enter a valid campus center, zoom 10–18, and an HTTPS institutional map source when confirming it.'},400);
+    const tenant=await env.DB.prepare('SELECT id FROM universities WHERE name=?').bind(university).first<{id:string}>();if(!tenant)return json({error:'University tenant not found.'},404);
+    const status=verified?'institution-verified':'unverified';
+    await env.DB.prepare('UPDATE universities SET map_center_lat=?,map_center_lon=?,map_zoom=?,map_center_status=?,map_center_source=? WHERE id=?').bind(latitude,longitude,zoom,status,verified?source:'',tenant.id).run();
+    await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),tenant.id,user.id,'university_map_center_updated','university',tenant.id,JSON.stringify({latitude,longitude,zoom,status,source:verified?source:''})).run();
+    return json({ok:true,status});
   }
   if(url.pathname==='/api/admin/roles'&&request.method==='POST') {
     const platform=hasRole(user,['platform_admin']),universityAdmin=hasRole(user,['university_admin']);
@@ -444,10 +464,11 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
   return json({error:'Not found'},404);
 }
 export default {
-  async fetch(request:Request,env:Env):Promise<Response> {
+  async fetch(request:Request,env:Env,ctx?:{waitUntil(promise:Promise<unknown>):void}):Promise<Response> {
     const url=new URL(request.url);
     if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):previewPage();
     if(request.method==='OPTIONS')return validOrigin(request,url)?addCors(request,url,new Response(null,{status:204})):json({error:'Cross-site request rejected'},403);
-    try{return addCors(request,url,await routeApi(request,env,url))}catch{return addCors(request,url,json({error:'The request could not be completed.'},500))}
+    const defer:Defer=async promise=>{if(ctx)ctx.waitUntil(promise);else await promise};
+    try{return addCors(request,url,await routeApi(request,env,url,defer))}catch{return addCors(request,url,json({error:'The request could not be completed.'},500))}
   }
 };

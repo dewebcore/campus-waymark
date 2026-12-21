@@ -40,6 +40,8 @@ test('account sessions persist workspaces and keep student records separate', as
     db.exec(readFileSync(new URL('../worker/migrations/0003_accounts_workspace.sql',import.meta.url),'utf8'));
     db.exec(readFileSync(new URL('../worker/migrations/0004_communities_moderation.sql',import.meta.url),'utf8'));
     db.exec(readFileSync(new URL('../worker/migrations/0005_manual_verification.sql',import.meta.url),'utf8'));
+    db.exec(readFileSync(new URL('../worker/migrations/0006_recovery_payments_bootstrap.sql',import.meta.url),'utf8'));
+    db.exec(readFileSync(new URL('../worker/migrations/0007_university_maps.sql',import.meta.url),'utf8'));
     const env={DB:{prepare(query:string){
       const statement=db.prepare(query);let values:unknown[]=[];
       return {bind(...args:unknown[]){values=args;return this;},async all(){return {results:statement.all(...values),success:true,meta:{changes:0}}},async first(){return statement.get(...values)||null},async run(){const result=statement.run(...values);return {results:[],success:true,meta:{changes:result.changes}}}};
@@ -97,6 +99,12 @@ test('account sessions persist workspaces and keep student records separate', as
     assert.equal((await send('/api/posts/'+post.id+'/report','POST',{reason:'Potentially incorrect details'},cookieHeader)).status,201);
     assert.equal((await send('/api/posts/'+post.id+'/moderate','PATCH',{status:'hidden'},cookieHeader)).status,403);
     db.prepare("INSERT INTO user_roles(user_id,university_id,role) VALUES((SELECT id FROM users WHERE email='one@example.test'),'oau','university_admin')").run();
+    const configuredMap=await send('/api/admin/universities/map','PUT',{latitude:7.51,longitude:4.52,zoom:16,institutionVerified:true,source:'https://oau.edu.ng/campus-map'},cookieHeader);
+    assert.equal(configuredMap.status,200);
+    assert.equal((await send('/api/admin/universities/map','PUT',{latitude:91,longitude:4.52,zoom:16},cookieHeader)).status,400);
+    const mapItems=(await (await send('/api/universities','GET')).json() as {items:{name:string;map_center_lat:number|null;map_center_status:string}[]}).items;
+    assert.equal(mapItems.find(item=>item.name==='Obafemi Awolowo University')?.map_center_lat,7.51);
+    assert.equal(mapItems.find(item=>item.name==='Obafemi Awolowo University')?.map_center_status,'institution-verified');
     const adminQueue=await send('/api/admin/reports','GET',undefined,cookieHeader);
     assert.equal((await adminQueue.json() as {items:unknown[]}).items.length,1);
     const catalogSubmission=await send('/api/admin/catalog','POST',{area:'announcements',title:'Official notice',detail:'Confirmed term dates',source:'https://oau.edu.ng/term-dates'},cookieHeader);
