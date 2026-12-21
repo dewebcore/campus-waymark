@@ -11,7 +11,7 @@ interface Statement {
 }
 interface Database { prepare(sql:string):Statement; batch<T=unknown>(statements:Statement[]):Promise<D1Result<T>[]> }
 interface Assets { fetch(request:Request):Promise<Response> }
-interface Env { DB:Database; ASSETS:Assets }
+interface Env { DB:Database; ASSETS?:Assets }
 type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string};
 const areas = new Set<Area>(['academic','finance','campus','onboarding','community','opportunities','announcements','actions']);
 const sessionDays = 7;
@@ -255,7 +255,7 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
 export default {
   async fetch(request:Request,env:Env):Promise<Response> {
     const url=new URL(request.url);
-    if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(request);
+    if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):json({error:'Static assets are unavailable in this Worker preview.'},503);
     try{return await routeApi(request,env,url)}catch{return json({error:'The request could not be completed.'},500)}
   }
 };

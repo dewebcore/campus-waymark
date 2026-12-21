@@ -4,7 +4,7 @@
   "compatibility_date": "2026-12-20",
   "preview_urls": false,
   "vars": { "TURNSTILE_SITE_KEY": "0x4AAAAAAG5CPttUapI_ePa8" },
-  "assets": { "directory": "../dist", "binding": "ASSETS", "run_worker_first": true, "not_found_handling": "single-page-application" },
+  "assets": { "directory": "../dist", "binding": "ASSETS", "run_worker_first": ["/api/*"], "not_found_handling": "single-page-application" },
   "d1_databases": [
     { "binding": "DB", "database_name": "campus-waymark", "database_id": "87b53da7-d89a-4acb-8f9d-fc42e698cde0", "migrations_dir": "migrations" }
   ]
