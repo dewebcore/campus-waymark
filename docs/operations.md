@@ -8,7 +8,7 @@ For local integrated development, run `npm run worker:dev`. Wrangler uses the ex
 
 ## Production database
 
-The Worker configuration preserves the existing `campus-waymark-server` Worker, `campus-waymark` database ID and `DB` binding. Migrations `0006_recovery_payments_bootstrap.sql` and `0007_university_maps.sql` add email verification, one-time recovery tokens, owner claiming and per-university map centers.
+The Worker configuration preserves the existing `campus-waymark-server` Worker, `campus-waymark` database ID and `DB` binding. New migrations are in `worker/migrations/0003_accounts_workspace.sql`, `0004_communities_moderation.sql` and `0005_manual_verification.sql`, after the existing catalog migrations.
 
 Before remote migration:
 
@@ -63,69 +63,90 @@ WHERE user_id = 'REPLACE_WITH_REVIEWED_USER_ID'
 
 To reject a request, set `users.verification_status` to `rejected` and the request status to `rejected`, with a short non-sensitive reason. Never put identity document numbers or the phrase answer in `verification_note`.
 
-## Account recovery
-
-University administrators can use **Profile & settings → University operations → Account recovery** after checking identity through the trusted offline process. The single-use code is shown once, stored only as a hash, expires after 30 minutes, and invalidates prior codes. It cannot be used for another tenant, an administrator account, or an unverified account. The student enters it in **Profile & settings → Recover your account** and chooses a new password. Email recovery becomes available only after configuring an HTTPS relay and the student has verified their email.
-
-For a platform owner who is locked out, the reviewed-account bootstrap controls remain configured separately. Set a high entropy `OWNER_BOOTSTRAP_SECRET` with `npx wrangler secret put OWNER_BOOTSTRAP_SECRET --config worker/wrangler.jsonc`; use **Claim platform ownership** once, then remove the secret. `OWNER_BOOTSTRAP_ALLOW_PENDING` defaults to `true` for initial setup, so restrict the secret to a trusted operator and unset it immediately after use. The one-time claim is stored in D1 and cannot be repeated.
-
-Break glass if the Worker recovery flow is unavailable: on a trusted computer run `node scripts/create-temporary-password.mjs`. Deliver its random password through the trusted offline channel, set the printed hash for the exact reviewed user ID in D1, delete that user's sessions and recovery tokens, and record the reason. Keep the terminal output private.
-
-In D1 Console, replace the two placeholders below and apply both statements:
-
-```sql
-UPDATE users
-SET password_hash = 'PASTE_PBKDF2_HASH_HERE',
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = 'REPLACE_WITH_REVIEWED_USER_ID'
-  AND verification_status = 'verified';
-
-DELETE FROM sessions WHERE user_id = 'REPLACE_WITH_REVIEWED_USER_ID';
-```
-
-The user signs in with Turnstile and the temporary password, then changes it in **Profile & settings → Password**. Password change verifies the current password and a fresh Turnstile token, then revokes the account's other sessions. Do not send temporary passwords through public posts or ordinary email.
-
-## Roles and administration
-
-Community moderation checks `user_roles` for `platform_admin`, `university_admin` or `moderator` on the matching university. No administrator account is seeded automatically. After the first account is registered, claim platform ownership once using the trusted bootstrap secret described above. D1 role assignment remains a break-glass fallback and must target the exact reviewed, verified user ID.
-
-```sql
--- Use only as a reviewed break-glass action after identifying the exact user ID.
-INSERT INTO user_roles(user_id, university_id, role, granted_by)
-SELECT id, NULL, 'platform_admin', id FROM users
-WHERE id = 'REPLACE_WITH_REVIEWED_USER_ID' AND status = 'active'
-AND verification_status = 'verified'
-AND NOT EXISTS (SELECT 1 FROM user_roles r WHERE r.user_id=users.id AND r.role='platform_admin' AND r.university_id IS NULL);
-```
-
-After that one-time bootstrap, platform admins can provision universities and grant university administrator roles in **Profile & settings → University operations**. University administrators can assign moderators only within their own university. Each target account must already be manually verified. Never grant a role to an account based only on an email claim.
-
-University administrators can submit sourced catalog entries and publish or reject pending items in the operator console. Publishing marks the source as reviewed by that university's operator. Public API reads return published rows only.
-
-## Provision another university
-
-The registration and signed-out profile selectors read from `/api/universities`. A platform administrator can create a tenant in the operator console. A tenant is not ready merely because a row exists. Before inviting students, the platform administrator must prepare reviewed institution-specific catalog content and sources, assign university administrators, and record the institution's identity-check and escalation process. University administrators then assign moderators and cover the review queue. Test two separate accounts for cross-university isolation before launch. Do not bulk-copy OAU catalog content into another tenant. The deployed database currently has only the OAU tenant.
-
-## Payments and external services
-
-Paystack checkout, signed webhook handling, status reconciliation and administrator review are implemented behind `PAYMENT_ITEMS` and a mode-matched `PAYSTACK_SECRET_KEY` plus `PAYSTACK_WEBHOOK_SECRET`. The default is test mode and an empty item list, so checkout remains disabled until configured. Start with Paystack test credentials and a test item. Remita is not implemented. Email account recovery remains disabled until a trusted HTTPS email relay is configured using `EMAIL_RELAY_URL` and `EMAIL_RELAY_TOKEN`.
-
-The relay receives `POST` JSON `{to,subject,text}` with `Authorization: Bearer <token>`. Configure `EMAIL_RELAY_URL` and `EMAIL_RELAY_TOKEN` as Worker secrets. A signed-in student must verify their email first; recovery links are sent only to verified addresses. No email relay has been configured or tested.
-
-PayStack item format: `[{"id":"ITEM_ID","universityId":"oau","label":"APPROVED PURPOSE","amountMinor":10000,"currency":"NGN"}]`. `amountMinor` is in kobo and must be positive. Never use a placeholder amount as an actual fee. Keep `PAYMENT_ITEMS` empty until the institution approves its purposes and prices. With a signing secret, only the timestamped `Paystack-Signature` header is accepted. A payment is successful only after server verification matches reference, amount, currency, mode, account email, user and tenant. Provider mismatches are audited and never treated as paid. Refunds and partial refund review remain in the Paystack dashboard.
-
-For a test deployment, use mode `test`, a Paystack test secret and webhook signing secret, and test-only catalog items. Set the webhook URL to `https://campus-waymark-server.dewebcore.workers.dev/api/payments/webhook/paystack`. Validate success, failed card, cancel, duplicate webhook, provider outage and reconciliation before considering live mode.
-
 ## Release order
 
-1. Confirm the D1 migration ledger contains only the already baselined migrations 0001–0005; take a D1 recovery point.
-2. Run `npm test`, `npm run typecheck`, `npm run build` and `npm run build:github-pages`.
-3. Apply the additive migrations: `npx wrangler d1 migrations apply campus-waymark --remote --config worker/wrangler.jsonc`. Stop if Wrangler lists anything except `0006_recovery_payments_bootstrap.sql` and `0007_university_maps.sql` as pending.
-4. Deploy the Worker with `npx wrangler deploy --config worker/wrangler.jsonc`.
-5. Push `main` to run GitHub Pages and Cloudflare Pages workflows. Cloudflare Pages workflow requires `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` repository secrets.
-6. Verify `/api/status`, university map config fields, app shell, login, password recovery disabled state, and the payment disabled state. Do not claim email or payment is enabled until external credentials have been supplied and tested.
+1. Take a D1 recovery point (note the current Time Travel bookmark: `npx wrangler d1 time-travel info campus-waymark --config worker/wrangler.jsonc`).
+2. `npx wrangler d1 migrations apply campus-waymark --remote --config worker/wrangler.jsonc`. With the baselined ledger only `0006_recovery_payments_bootstrap.sql` and `0007_workspace_revision.sql` should be listed. Stop if anything else is.
+3. `npm ci && npm test && npm run build && npx wrangler deploy --config worker/wrangler.jsonc`.
+4. Push `main` for the two frontend workflows.
 
-Turnstile server-side verification is configured on the Worker; confirm the Cloudflare Turnstile widget allows both `campus-waymark.pages.dev` and `dewebcore.github.io`. Email delivery is not configured. The PWA caches app assets only, not API responses or private account data.
+The migration is additive. Migrate before deploying: password change and recovery need the new table.
+
+## Account recovery
+
+Offline route (always available, no email needed):
+
+1. A university or platform administrator confirms the person through the university's trusted offline process.
+2. **Profile & settings → University operations → Account recovery**: enter the email and a note, tick the confirmation and create the code.
+3. The code is shown once. Hand it over through the same trusted channel. Only its hash is stored.
+4. The person opens **Profile & settings** while signed out and enters the code and a new password. It expires after 30 minutes, works once, signs out every session and does not sign them in.
+
+University administrators are limited to their own university and cannot recover another university or platform administrator. A new code replaces the previous one. The security phrase plays no part in recovery.
+
+Optional email route: set `EMAIL_RELAY_URL` (HTTPS) and `EMAIL_RELAY_TOKEN` as Worker secrets. The relay receives `POST` JSON `{to,subject,text}` with `Authorization: Bearer <token>`. A signed in student must first verify their address from Profile & settings. Recovery links go only to verified addresses. No relay or provider has been tested.
+
+Break glass (the only platform administrator is locked out): run `node scripts/create-temporary-password.mjs` on a trusted computer, then in the D1 Console set `users.password_hash` to the printed hash for that exact user ID, delete that user's rows from `sessions` and `recovery_tokens`, and record why.
+
+## First platform owner (one time)
+
+No account becomes an administrator because of its email address, and holding the secret is not enough on its own: the account must already be verified.
+
+1. Register your account in the app. It stays pending.
+2. Verify yourself once as the Cloudflare account holder. This is the trusted step, because no administrator exists yet to approve you:
+   `npx wrangler d1 execute campus-waymark --remote --config worker/wrangler.jsonc --command "UPDATE users SET verification_status='verified',verified_by='operator',verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email='YOUR_EMAIL' AND status='active'"`
+3. Create a random value of at least 32 characters (`openssl rand -base64 32`), then `npx wrangler secret put OWNER_BOOTSTRAP_SECRET --config worker/wrangler.jsonc` and paste it at the prompt. Do not save it anywhere else.
+4. Open `https://campus-waymark.pages.dev/#owner-claim` and enter your email, password and the secret.
+5. Sign in, then `npx wrangler secret delete OWNER_BOOTSTRAP_SECRET --config worker/wrangler.jsonc`.
+
+The claim is one row in `owner_claim`, and is refused once any platform administrator exists. Every refusal returns the same message. Pending accounts are always refused. The old `OWNER_BOOTSTRAP_ALLOW_PENDING` setting no longer exists.
+
+## Payments (Paystack)
+
+Payments stay off until all of these exist:
+
+| Setting | Where | Notes |
+| --- | --- | --- |
+| `PAYSTACK_SECRET_KEY` | Worker secret | `sk_test_…` in test mode. A key that does not match the mode is ignored |
+| `PAYSTACK_WEBHOOK_SECRET` | Worker secret | `whsec_…` from Paystack Dashboard → Developers → API configuration |
+| `PAYSTACK_MODE` | `wrangler.jsonc` var | `test` by default. `live` only after test sign off |
+| `PAYMENT_ITEMS` | `wrangler.jsonc` var | JSON string of approved items. Empty by default |
+| Webhook URL | Paystack Dashboard | `https://campus-waymark-server.dewebcore.workers.dev/api/payments/webhook/paystack` |
+
+Item format (values here are placeholders, not fees): `[{"id":"ITEM_ID","universityId":"oau","label":"APPROVED PURPOSE","amountMinor":0,"currency":"NGN"}]`. `amountMinor` is in kobo and must be above zero. Items are only offered to students of that university. Vars are replaced on each deploy, so edit them in `wrangler.jsonc`, not only in the dashboard.
+
+Turn off any option that passes Paystack charges to the customer: the verified amount must equal the item amount exactly.
+
+Behaviour: the Worker creates the reference and a pending record, then marks it successful only after calling Paystack's verify endpoint and matching reference, amount, currency, test or live domain, user, email and university. With a signing secret set, only the timestamped `Paystack-Signature` header is accepted (300 second window). Without one, the deprecated `X-Paystack-Signature` is checked. Provider failures answer 503 so Paystack retries.
+
+Delayed or missing webhooks: the student uses **Check status**; an administrator uses **University operations → Unconfirmed payments → Verify with Paystack**. A mismatch is never marked paid and is logged as `payment_mismatch` in `audit_logs`. Refunds are made in the Paystack Dashboard; review partial refunds there, as the app has no partial refund state. Verified payments are not polled for later reversals.
+
+Test before live: success, failed card, cancel, resent webhook, and a webhook with the endpoint temporarily unavailable.
+
+## Remita
+
+Not implemented and not offered. Payment items may name `"provider":"paystack"` (default) or `"remita"`; an item whose provider is not configured is never shown or started, and existing records for it cannot be verified. No current official protocol or merchant credentials were available. To add it, supply: the current official Remita API document for your product, sandbox and live base URLs, merchant ID, service type ID, API key, the request and status hash formulas, and how notifications are authenticated. It plugs into `PaymentProvider` in `worker/payments.ts`.
+
+## Cloudflare Pages
+
+`.github/workflows/deploy-cloudflare-pages.yml` builds `dist` with base `/`. Add GitHub repository secrets `CLOUDFLARE_API_TOKEN` (custom token, only Account → Cloudflare Pages → Edit, on the one account) and `CLOUDFLARE_ACCOUNT_ID`. Without them the deploy step is skipped with a warning. If the Pages project is connected to Git in the dashboard, either set its build command to `npm run build` and output directory to `dist`, or turn off its automatic deployments so only one path publishes.
+
+Turnstile verification needs the widget to allow `campus-waymark.pages.dev` and `dewebcore.github.io`.
+
+## Workspace sync
+
+Planner data is saved on the device first, then sent to the account with a revision number. If another device saved first, the server answers 409 with its copy and the app merges both (keeping anything deleted on this device deleted), then saves again. Failures are retried with growing delays and are shown in the sidebar as "Not synced yet". The tab also refreshes from the account when it regains focus and nothing is waiting to upload. An entry deleted on one device can reappear if the other device edited it before syncing.
+
+## Turnstile
+
+Every public or sensitive form needs a fresh token. The Worker verifies it with Cloudflare each time, requires the matching action (`login`, `register`, `manual-check`, `password-change`, `recover`, `owner-claim`), and accepts only the hostnames `campus-waymark.pages.dev` and `dewebcore.github.io` (plus the Worker host). Expired, reused or wrong action tokens are refused with 403. If Cloudflare cannot be reached or the secret is missing, the Worker answers 503 and never lets the request through. In the widget settings, keep exactly those hostnames allowed.
+
+## Browser checks
+
+`scripts/ui-check.py` (needs `pip install playwright`) drives the built app at phone and desktop widths and covers signed in sync, communities and payment screens against stubbed API responses. Start the app with `npx wrangler dev --config worker/wrangler.jsonc --port 8787` first.
+
+## Password hashing limit
+
+Cloudflare's production runtime rejects PBKDF2 above 100,000 iterations, so that is what the app uses. This is below current OWASP guidance. Hashes made at 210,000 cannot be verified on Workers. If sign up fails with a CPU limit error (1102), the Worker needs a paid plan.
 
 ## Deployment verification
 
@@ -135,6 +156,4 @@ The reference URL `https://campus-waymark.pages.dev` is not proof of an active d
 
 ## Current deployment record
 
-The production D1 already contained the schema shapes from migrations 0001–0005, but its Wrangler migration ledger was empty. After checking the live table and column inventory, the ledger was baselined with those five migration filenames without rerunning DDL. The live database had no university, account, catalog, or community rows; the intended OAU university seed was restored. There are no published D1 catalog entries or production test accounts. The OAU directory bundled in the frontend remains available. The API Worker is at `https://campus-waymark-server.dewebcore.workers.dev`; user-facing sites are `https://campus-waymark.pages.dev` and `https://dewebcore.github.io/campus-waymark`. The dashboard Worker preview shows a link to Cloudflare Pages because that preview runtime does not include static assets.
-
-The deployed Worker retains the existing database binding and Turnstile keys. The Pages frontends use credentialed CORS to the Worker API and partitioned Secure HttpOnly cookies. The operator console handles account review, reports, catalog publication, tenant provisioning, scoped operator assignment, and per-university map centers. Paystack and account recovery code are present but require external secrets and a D1 migration before use. Production role bootstrap and multi-university onboarding have not yet been completed.
+Last recorded production state (before this release): migrations 0001–0005 baselined, OAU the only tenant, no accounts or published catalog. This release (migrations 0006 and 0007, recovery, Paystack, owner claim, sync) has been tested locally only and has not been applied or deployed to production. Email delivery and live payments are not configured or tested.
