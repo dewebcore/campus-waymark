@@ -1,28 +1,261 @@
 import type { CatalogRecord } from '../src/catalog';
-interface Statement { bind(...values: unknown[]): Statement; all<T>(): Promise<{results:T[]}> }
-interface Database { prepare(sql: string): Statement }
-interface Assets { fetch(request: Request): Promise<Response> }
-interface Env { DB: Database; ASSETS: Assets }
+
+type Area = 'academic' | 'finance' | 'campus' | 'onboarding' | 'community' | 'opportunities' | 'announcements' | 'actions';
+type Entry = { id:string; area:Area; title:string; detail:string; date:string; category:string; status:string; amount:number; source:string; [key:string]:unknown };
+type D1Result<T> = { results:T[]; success:boolean; meta:{changes:number} };
+interface Statement {
+  bind(...values:unknown[]):Statement;
+  all<T>():Promise<D1Result<T>>;
+  first<T>():Promise<T|null>;
+  run():Promise<D1Result<never>>;
+}
+interface Database { prepare(sql:string):Statement; batch<T=unknown>(statements:Statement[]):Promise<D1Result<T>[]> }
+interface Assets { fetch(request:Request):Promise<Response> }
+interface Env { DB:Database; ASSETS:Assets }
+type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string};
+const areas = new Set<Area>(['academic','finance','campus','onboarding','community','opportunities','announcements','actions']);
+const sessionDays = 7;
+
+function json(data:unknown,status=200,headers?:HeadersInit) {
+  const result=new Headers(headers);
+  result.set('Content-Type','application/json; charset=utf-8');
+  result.set('Cache-Control','no-store');
+  result.set('X-Content-Type-Options','nosniff');
+  return new Response(JSON.stringify(data),{status,headers:result});
+}
+function text(value:unknown,max:number,required=false) {
+  if(typeof value!=='string')return required?null:'';
+  const normalized=value.trim();
+  return normalized.length<=max&&(!required||normalized.length>0)?normalized:null;
+}
+function cookieValue(request:Request,name:string) {
+  const cookies=request.headers.get('Cookie')||'';
+  for(const part of cookies.split(';')) {
+    const at=part.indexOf('=');
+    if(at>=0&&part.slice(0,at).trim()===name)return part.slice(at+1).trim();
+  }
+  return '';
+}
+function base64url(bytes:Uint8Array) {
+  let binary='';for(const value of bytes)binary+=String.fromCharCode(value);
+  return btoa(binary).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+}
+async function sha256(value:string) {
+  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));
+  return base64url(new Uint8Array(bytes));
+}
+async function passwordHash(password:string,salt:string) {
+  const padded=salt.replaceAll('-','+').replaceAll('_','/');
+  const raw=atob(padded+'='.repeat((4-padded.length%4)%4));
+  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveBits']);
+  const bits=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:Uint8Array.from(raw,c=>c.charCodeAt(0)),iterations:210000},key,256);
+  return base64url(new Uint8Array(bits));
+}
+async function makePassword(password:string) {
+  const salt=base64url(crypto.getRandomValues(new Uint8Array(16)));
+  return 'pbkdf2-sha256$210000$'+salt+'$'+await passwordHash(password,salt);
+}
+async function checkPassword(password:string,stored:string) {
+  const [algorithm,rounds,salt,expected]=stored.split('$');
+  if(algorithm!=='pbkdf2-sha256'||rounds!=='210000'||!salt||!expected)return false;
+  const actual=await passwordHash(password,salt);
+  const a=new TextEncoder().encode(actual),b=new TextEncoder().encode(expected);
+  if(a.length!==b.length)return false;
+  let difference=0;for(let i=0;i<a.length;i++)difference|=a[i]^b[i];
+  return difference===0;
+}
+function cookie(token:string,maxAge:number) {
+  return 'waymark_session='+token+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age='+maxAge;
+}
+function safeUser(row:UserRow) {
+  let workspace:{entries:Entry[];readNoticeIds:string[]}={entries:[],readNoticeIds:[]};
+  try {const parsed=JSON.parse(row.workspace_data);if(Array.isArray(parsed.entries))workspace={entries:parsed.entries,readNoticeIds:Array.isArray(parsed.readNoticeIds)?parsed.readNoticeIds:[]};} catch {}
+  return {id:row.id,email:row.email,name:row.name,faculty:row.faculty,department:row.department,level:row.level,university:row.university,entries:workspace.entries,readNoticeIds:workspace.readNoticeIds};
+}
+async function currentUser(request:Request,env:Env) {
+  const token=cookieValue(request,'waymark_session');
+  if(!token||token.length>128)return null;
+  return env.DB.prepare("SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM sessions s JOIN users u ON u.id=s.user_id JOIN universities v ON v.id=u.university_id WHERE s.token_hash=? AND s.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND u.status='active'")
+    .bind(await sha256(token)).first<UserRow>();
+}
+function validOrigin(request:Request,url:URL) {
+  const origin=request.headers.get('Origin');
+  if(origin&&origin!==url.origin)return false;
+  return request.headers.get('Sec-Fetch-Site')!=='cross-site';
+}
+async function readBody(request:Request) {
+  const length=Number(request.headers.get('Content-Length')||0);
+  if(length>160000)throw new Error('payload-too-large');
+  const data=await request.json();
+  if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('invalid-body');
+  return data as Record<string,unknown>;
+}
+async function rateAllowed(request:Request,env:Env,scope:string,subject:string,max:number) {
+  const ip=request.headers.get('CF-Connecting-IP')||'unknown';
+  const key=await sha256(scope+'|'+ip+'|'+subject.toLowerCase());
+  await env.DB.prepare("INSERT INTO auth_attempts(attempt_key,attempts,window_started_at) VALUES(?,1,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(attempt_key) DO UPDATE SET attempts=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN 1 ELSE auth_attempts.attempts+1 END,window_started_at=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE auth_attempts.window_started_at END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+    .bind(key).run();
+  const row=await env.DB.prepare('SELECT attempts FROM auth_attempts WHERE attempt_key=?').bind(key).first<{attempts:number}>();
+  return (row?.attempts||0)<=max;
+}
+function validEntry(value:unknown):value is Entry {
+  if(!value||typeof value!=='object'||Array.isArray(value))return false;
+  const item=value as Record<string,unknown>;
+  return typeof item.id==='string'&&item.id.length>0&&item.id.length<=80&&areas.has(item.area as Area)&&
+    typeof item.title==='string'&&item.title.trim().length>0&&item.title.length<=200&&
+    typeof item.detail==='string'&&item.detail.length<=8000&&typeof item.date==='string'&&item.date.length<=32&&
+    typeof item.category==='string'&&item.category.length<=100&&typeof item.status==='string'&&item.status.length<=40&&
+    typeof item.amount==='number'&&Number.isFinite(item.amount)&&item.amount>=0&&item.amount<=1e12&&
+    typeof item.source==='string'&&item.source.length<=2000;
+}
+async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
+  if(url.pathname==='/api/status'&&request.method==='GET') {
+    const result=await env.DB.prepare('SELECT 1 AS ready').all<{ready:number}>();
+    return json({service:'Campus Waymark',database:result.results[0]?.ready===1});
+  }
+  if(url.pathname==='/api/catalog'&&request.method==='GET') {
+    const university=url.searchParams.get('university')||'Obafemi Awolowo University';
+    const area=url.searchParams.get('area')||'';
+    const search='%'+(url.searchParams.get('q')||'').trim()+'%';
+    const limit=Math.min(100,Math.max(1,Math.floor(Number(url.searchParams.get('limit'))||50)));
+    const offset=Math.max(0,Math.floor(Number(url.searchParams.get('offset'))||0));
+    const result=await env.DB.prepare("SELECT * FROM catalog WHERE university=? AND status='Published' AND (?='' OR area=?) AND (title LIKE ? OR detail LIKE ? OR course LIKE ?) ORDER BY updated_at DESC,id ASC LIMIT ? OFFSET ?")
+      .bind(university,area,area,search,search,search,limit+1,offset).all<CatalogRecord>();
+    return json({items:result.results.slice(0,limit),nextOffset:result.results.length>limit?offset+limit:null});
+  }
+  if(!validOrigin(request,url))return json({error:'Cross-site request rejected'},403);
+  if(url.pathname==='/api/auth/register'&&request.method==='POST') {
+    let body:Record<string,unknown>;
+    try{body=await readBody(request)}catch(e){return json({error:e instanceof Error&&e.message==='payload-too-large'?'Request too large':'Invalid request body'},400)}
+    const email=text(body.email,254,true)?.toLowerCase();
+    const name=text(body.name,100,true);
+    const password=typeof body.password==='string'?body.password:'';
+    const faculty=text(body.faculty,160),department=text(body.department,160),level=text(body.level,40);
+    const university=text(body.university,160)||'Obafemi Awolowo University';
+    if(!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!name||faculty===null||department===null||level===null||password.length<12||password.length>128)
+      return json({error:'Enter your name, a valid email, faculty, department, level, and a password of 12–128 characters.'},400);
+    if(!await rateAllowed(request,env,'register',email,5))return json({error:'Too many registration attempts. Try again in 15 minutes.'},429);
+    const universityRow=await env.DB.prepare('SELECT id FROM universities WHERE name=?').bind(university).first<{id:string}>();
+    if(!universityRow)return json({error:'This university is not available yet.'},400);
+    const userId=crypto.randomUUID(),token=base64url(crypto.getRandomValues(new Uint8Array(32)));
+    try{
+      await env.DB.prepare('INSERT INTO users(id,email,password_hash,name,faculty,department,level,university_id) VALUES(?,?,?,?,?,?,?,?)')
+        .bind(userId,email,await makePassword(password),name,faculty,department,level,universityRow.id).run();
+      await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days'))")
+        .bind(crypto.randomUUID(),userId,await sha256(token)).run();
+      const user=await env.DB.prepare('SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM users u JOIN universities v ON v.id=u.university_id WHERE u.id=?')
+        .bind(userId).first<UserRow>();
+      return json({user:user?safeUser(user):null},201,{'Set-Cookie':cookie(token,sessionDays*86400)});
+    }catch{return json({error:'An account with this email may already exist.'},409)}
+  }
+  if(url.pathname==='/api/auth/login'&&request.method==='POST') {
+    let body:Record<string,unknown>;
+    try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const email=text(body.email,254,true)?.toLowerCase(),password=typeof body.password==='string'?body.password:'';
+    if(!email||!password||password.length>128)return json({error:'Enter your email and password.'},400);
+    if(!await rateAllowed(request,env,'login',email,8))return json({error:'Too many sign-in attempts. Try again in 15 minutes.'},429);
+    const row=await env.DB.prepare("SELECT u.id,u.email,u.password_hash,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM users u JOIN universities v ON v.id=u.university_id WHERE u.email=? AND u.status='active'")
+      .bind(email).first<UserRow&{password_hash:string}>();
+    if(!row||!await checkPassword(password,row.password_hash))return json({error:'Email or password is incorrect.'},401);
+    const token=base64url(crypto.getRandomValues(new Uint8Array(32)));
+    await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days'))")
+      .bind(crypto.randomUUID(),row.id,await sha256(token)).run();
+    return json({user:safeUser(row)},200,{'Set-Cookie':cookie(token,sessionDays*86400)});
+  }
+  if(url.pathname==='/api/auth/logout'&&request.method==='POST') {
+    const token=cookieValue(request,'waymark_session');
+    if(token)await env.DB.prepare('DELETE FROM sessions WHERE token_hash=?').bind(await sha256(token)).run();
+    return json({ok:true},200,{'Set-Cookie':cookie('',0)});
+  }
+  const user=await currentUser(request,env);
+  if(!user)return json({error:'Sign in required.'},401);
+  if(url.pathname==='/api/me'&&request.method==='GET')return json({user:safeUser(user)});
+  if(url.pathname==='/api/communities'&&request.method==='GET') {
+    const rows=await env.DB.prepare("SELECT c.id,c.area,c.title,c.course_code,c.description,c.status,c.created_at,u.name AS creator,(SELECT COUNT(*) FROM community_memberships m WHERE m.community_id=c.id) AS member_count FROM communities c JOIN users u ON u.id=c.created_by WHERE c.university_id=? AND c.status='active' AND (?='' OR c.area=?) AND (?='' OR c.title LIKE ? OR c.course_code LIKE ?) ORDER BY c.created_at DESC LIMIT 100")
+      .bind(user.university_id,url.searchParams.get('area')||'',url.searchParams.get('area')||'',(url.searchParams.get('q')||'').trim(),'%'+(url.searchParams.get('q')||'').trim()+'%','%'+(url.searchParams.get('q')||'').trim()+'%').all<Record<string,unknown>>();
+    return json({items:rows.results});
+  }
+  if(url.pathname==='/api/communities'&&request.method==='POST') {
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const area=text(body.area,30,true),title=text(body.title,120,true),course=text(body.courseCode,40),description=text(body.description,1000);
+    if(!area||!['course','faculty','department','study_group'].includes(area)||!title||course===null||description===null)return json({error:'Enter a valid community title and type.'},400);
+    if(!await rateAllowed(request,env,'community-create',user.id,10))return json({error:'Too many community requests. Try again later.'},429);
+    const id=crypto.randomUUID();
+    await env.DB.prepare('INSERT INTO communities(id,university_id,area,title,course_code,description,created_by) VALUES(?,?,?,?,?,?,?)').bind(id,user.university_id,area,title,course,description,user.id).run();
+    await env.DB.prepare("INSERT INTO community_memberships(community_id,user_id,role) VALUES(?,?,'owner')").bind(id,user.id).run();
+    return json({id,title,area,course_code:course,description,status:'active'},201);
+  }
+  const communityMatch=url.pathname.match(/^\/api\/communities\/([\w-]+)(?:\/(posts|join))?$/);
+  if(communityMatch) {
+    const communityId=communityMatch[1],sub=communityMatch[2]||'';
+    const community=await env.DB.prepare("SELECT id,area,title,course_code,description,status FROM communities WHERE id=? AND university_id=?").bind(communityId,user.university_id).first<{id:string;area:string;title:string;course_code:string;description:string;status:string}>();
+    if(!community||community.status!=='active')return json({error:'Community not found.'},404);
+    if(sub==='join'&&request.method==='POST') {
+      await env.DB.prepare("INSERT INTO community_memberships(community_id,user_id) VALUES(?,?) ON CONFLICT(community_id,user_id) DO NOTHING").bind(communityId,user.id).run();
+      return json({ok:true});
+    }
+    if(sub==='posts'&&request.method==='GET') {
+      const rows=await env.DB.prepare("SELECT p.id,p.user_id,p.content,p.created_at,u.name AS author,(SELECT COUNT(*) FROM community_comments c WHERE c.post_id=p.id AND c.status='published') AS comment_count FROM community_posts p JOIN users u ON u.id=p.user_id WHERE p.community_id=? AND p.status='published' ORDER BY p.created_at DESC LIMIT 100").bind(communityId).all<Record<string,unknown>>();
+      return json({community,items:rows.results});
+    }
+    if(sub==='posts'&&request.method==='POST') {
+      const member=await env.DB.prepare('SELECT 1 AS ok FROM community_memberships WHERE community_id=? AND user_id=?').bind(communityId,user.id).first<{ok:number}>();
+      if(!member)return json({error:'Join this community before posting.'},403);
+      let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+      const content=text(body.content,8000,true);if(!content)return json({error:'Post text must be between 1 and 8000 characters.'},400);
+      if(!await rateAllowed(request,env,'community-post',user.id,20))return json({error:'Too many posts. Try again later.'},429);
+      const id=crypto.randomUUID();await env.DB.prepare('INSERT INTO community_posts(id,community_id,user_id,content) VALUES(?,?,?,?)').bind(id,communityId,user.id,content).run();
+      return json({id,community_id:communityId,user_id:user.id,content,author:user.name,status:'published'},201);
+    }
+    return json({error:'Not found'},404);
+  }
+  const postMatch=url.pathname.match(/^\/api\/posts\/([\w-]+)(?:\/(comments|report|moderate))?$/);
+  if(postMatch) {
+    const postId=postMatch[1],sub=postMatch[2]||'';
+    const post=await env.DB.prepare("SELECT p.id,p.community_id,p.user_id,p.content,p.status,c.university_id FROM community_posts p JOIN communities c ON c.id=p.community_id WHERE p.id=? AND c.university_id=?").bind(postId,user.university_id).first<{id:string;community_id:string;user_id:string;content:string;status:string;university_id:string}>();
+    if(!post)return json({error:'Post not found.'},404);
+    if(sub==='comments'&&request.method==='GET') {
+      const rows=await env.DB.prepare("SELECT c.id,c.user_id,c.content,c.created_at,u.name AS author FROM community_comments c JOIN users u ON u.id=c.user_id WHERE c.post_id=? AND c.status='published' ORDER BY c.created_at ASC LIMIT 100").bind(postId).all<Record<string,unknown>>();return json({items:rows.results});
+    }
+    if(sub==='comments'&&request.method==='POST') {
+      const member=await env.DB.prepare('SELECT 1 AS ok FROM community_memberships WHERE community_id=? AND user_id=?').bind(post.community_id,user.id).first<{ok:number}>();if(!member)return json({error:'Join this community before commenting.'},403);
+      let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}const content=text(body.content,4000,true);if(!content)return json({error:'Comment text must be between 1 and 4000 characters.'},400);
+      const id=crypto.randomUUID();await env.DB.prepare('INSERT INTO community_comments(id,post_id,user_id,content) VALUES(?,?,?,?)').bind(id,postId,user.id,content).run();return json({id,post_id:postId,user_id:user.id,content,author:user.name},201);
+    }
+    if(sub==='report'&&request.method==='POST') {
+      let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}const reason=text(body.reason,1000,true);if(!reason)return json({error:'Describe the concern.'},400);
+      const id=crypto.randomUUID();await env.DB.prepare("INSERT INTO content_reports(id,university_id,reporter_id,target_type,target_id,reason) VALUES(?,?,?,'post',?,?)").bind(id,user.university_id,user.id,postId,reason).run();return json({id,status:'open'},201);
+    }
+    if(sub==='moderate'&&request.method==='PATCH') {
+      const allowed=await env.DB.prepare("SELECT 1 AS ok FROM user_roles WHERE user_id=? AND role IN ('platform_admin','university_admin','moderator') AND (university_id=? OR university_id IS NULL) LIMIT 1").bind(user.id,user.university_id).first<{ok:number}>();if(!allowed)return json({error:'Moderator permission required.'},403);
+      let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}const status=text(body.status,20,true);if(status!=='published'&&status!=='hidden'&&status!=='removed')return json({error:'Invalid moderation status.'},400);
+      await env.DB.prepare('UPDATE community_posts SET status=?,updated_at=strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE id=?').bind(status,postId).run();
+      await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),user.university_id,user.id,'community_post_moderated','post',postId,JSON.stringify({status})).run();return json({ok:true,status});
+    }
+    return json({error:'Not found'},404);
+  }
+  if(url.pathname==='/api/workspace'&&request.method==='PUT') {
+    let body:Record<string,unknown>;
+    try{body=await readBody(request)}catch(e){return json({error:e instanceof Error&&e.message==='payload-too-large'?'Workspace is too large.':'Invalid request body'},400)}
+    const profile=body.profile,entries=body.entries,readNoticeIds=body.readNoticeIds;
+    if(!profile||typeof profile!=='object'||Array.isArray(profile)||!Array.isArray(entries)||entries.length>500||!entries.every(validEntry)||!Array.isArray(readNoticeIds)||readNoticeIds.length>500)
+      return json({error:'Workspace data is invalid or exceeds the 500 entry limit.'},400);
+    const p=profile as Record<string,unknown>;
+    if(text(p.name,100,true)===null||text(p.faculty,160)===null||text(p.department,160)===null||text(p.level,40)===null)
+      return json({error:'Profile fields are invalid.'},400);
+    const workspace=JSON.stringify({entries,readNoticeIds:readNoticeIds.filter((id):id is string=>typeof id==='string').slice(0,500)});
+    if(workspace.length>150000)return json({error:'Workspace is too large.'},413);
+    await env.DB.prepare("UPDATE users SET name=?,faculty=?,department=?,level=?,workspace_data=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND university_id=?")
+      .bind(text(p.name,100,true),text(p.faculty,160),text(p.department,160),text(p.level,40),workspace,user.id,user.university_id).run();
+    return json({ok:true});
+  }
+  if(url.pathname==='/api/workspace'&&request.method==='GET')return json({workspace:safeUser(user)});
+  return json({error:'Not found'},404);
+}
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
-    if (request.method !== 'GET') return Response.json({error:'Method not supported'}, {status:405});
-    if (url.pathname === '/api/status') {
-      const result = await env.DB.prepare('SELECT 1 AS ready').all<{ready:number}>();
-      return Response.json({service:'Campus Waymark', database: result.results[0]?.ready === 1});
-    }
-    if (url.pathname === '/api/catalog') {
-      const university = url.searchParams.get('university') || 'Obafemi Awolowo University';
-      const area = url.searchParams.get('area') || '';
-      const search = '%' + (url.searchParams.get('q') || '').trim() + '%';
-      const limit = Math.min(100,Math.max(1,Math.floor(Number(url.searchParams.get('limit')) || 50)));
-      const offset = Math.max(0,Math.floor(Number(url.searchParams.get('offset')) || 0));
-      const result = await env.DB.prepare(
-        "SELECT * FROM catalog WHERE university = ? AND status = 'Published' AND (? = '' OR area = ?) AND (title LIKE ? OR detail LIKE ? OR course LIKE ?) ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?"
-      ).bind(university,area,area,search,search,search,limit+1,offset).all<CatalogRecord>();
-      return Response.json({items:result.results.slice(0,limit), nextOffset:result.results.length > limit ? offset+limit : null});
-    }
-    return Response.json({error:'Not found'}, {status:404});
+  async fetch(request:Request,env:Env):Promise<Response> {
+    const url=new URL(request.url);
+    if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(request);
+    try{return await routeApi(request,env,url)}catch{return json({error:'The request could not be completed.'},500)}
   }
 };

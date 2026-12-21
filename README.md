@@ -1,34 +1,32 @@
 # Campus Waymark
 
-An independent university experience workspace, initially oriented toward Obafemi Awolowo University. Campus Waymark has no claimed university endorsement.
+Campus Waymark is an independent student workspace initially focused on Obafemi Awolowo University. It does not claim university endorsement.
 
-## Current scope
+## Implemented
 
-The application provides a responsive React workspace with a dashboard, personal academic planner, financial planner, campus guide, fresher checklist, community planning notes, opportunity tracker, notices and a connected action centre. Profile and personal entries are saved in the current browser. The Worker serves the public institutional catalog from D1 and the built frontend from Worker assets.
-
-This is a **development build**. It has no account system, cross-device sync, live community discussion, remote content administration, payment processing or institutional integrations. Do not use it to store sensitive information on shared devices. Production launch requires independent security engineering and review.
+- Responsive workspace for academic plans, budgets, campus directory, fresher checklist, opportunities, notices and a unified action centre.
+- Local-first planner with optional account sign-in and cross-device workspace sync.
+- Worker-backed account registration, sign-in, sign-out and persistent secure sessions.
+- University-scoped course, faculty, department and study group communities with posts, comments, reporting and moderator-only post actions.
+- Published catalog reads from D1, source and verification labels, and installable PWA shell with offline asset caching.
+- Prepared D1 schemas for notification history, administrative roles, audit events and payment records.
 
 ## Local development
 
 Use Node.js 24 or later and npm.
 
 1. Run `npm install`.
-2. Run `npm run dev` and open the Vite URL.
-3. Run `npm test` for the dependency-free business logic and Worker routing tests.
+2. Run `npm run dev` for the Vite frontend.
+3. Run `npm test` for business logic, SQLite migrations and Worker route workflows.
 4. Run `npm run typecheck` and `npm run build`.
-5. To run the integrated Worker locally, run `npm run worker:dev`. Wrangler may require Cloudflare tooling prerequisites. The local D1 database starts separately from production.
+5. Run `npm run worker:dev` for the integrated Worker and local D1.
 
-The browser workspace works without a catalog connection. The integrated build requests the catalog from the same origin. `VITE_API_URL` can override the API origin at build time when the hosting arrangement supports cross-origin requests.
+The browser planner remains usable while signed out. Signed-in workspace records are private to their account. The API uses the same-origin app by default. Set `VITE_API_URL` at build time only when the API is deliberately hosted on a different origin. Cross-origin cookies and CORS are not configured by default.
 
-## Data and architecture
+## Database and deployment
 
-See [architecture](docs/architecture.md) and [operations](docs/operations.md). The application deliberately does not seed fabricated university locations, opportunities or official announcements. Personal starter tasks are suggestions.
+The Worker uses the existing `campus-waymark-server` Worker and `campus-waymark` D1 database binding `DB`. Migrations 0001–0004 are additive. Before applying them in production, inspect the live schema and migration history and take a recovery point. Never reset the database. See [operations](docs/operations.md) and [architecture](docs/architecture.md).
 
-## Delivery status
+The application still needs an email delivery provider for account verification and password recovery. Administrative role grants need a trusted operator bootstrap. Paystack and Remita credentials are not configured, so live payment actions are not available. Institutional integrations and privileged OAU data are not assumed. Only sources explicitly marked as verified should be presented as independently verified university information.
 
-The repository and Cloudflare production resources have not been changed. The configuration references the specified existing Worker and D1 binding. Production deployment, migrations and account features require further work as described in the operations guide.
-## Local preview fallback
-
-If the development dependency optimizer cannot run in a restricted filesystem, use `npm run dev:preview` to build and serve the production frontend locally. Restart after source changes. The preview alone does not run the Worker API.
-
-The campus guide includes an OAU directory sourced from the [university website](https://oauife.edu.ng/), with a [library source](https://holibrary.oauife.edu.ng/about-us/) and links to [orientation resources](https://oauife.edu.ng/student-affairs/). Directory names are sourced listings and do not supply verified walking routes.
+No security audit, regulatory compliance review or live production deployment is claimed by this README. Confirm the production domain and run a post-deployment smoke check after migrations and deployment.

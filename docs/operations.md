@@ -1,45 +1,39 @@
 # Operations
 
-## Cloudflare configuration
+## Local checks
 
-The configuration in `worker/wrangler.jsonc` names the existing Worker `campus-waymark-server`, the existing D1 database `campus-waymark` with ID `87b53da7-d89a-4acb-8f9d-fc42e698cde0`, and the binding `DB`. The assets binding serves the Vite build. No secrets are included.
+Run `npm test`, `npm run typecheck` and `npm run build` before deployment. The Worker route tests apply the catalog, account and community migrations to in-memory SQLite and exercise registration, sessions, workspace persistence, community creation, posting, comments, reports and authorization. They do not contact production D1 or Cloudflare.
 
-## Database and migrations
+For local integrated development, run `npm run worker:dev`. Wrangler uses the existing `worker/wrangler.jsonc` configuration and a separate local D1 state. Do not point destructive local commands at a remote database.
 
-The versioned migration `worker/migrations/0001_catalog.sql` creates the public catalog and index. `0002_catalog_details.sql` adds editorial metadata columns. Before any production migration, the owner must inspect the actual database schema and migration history, compare the migration with existing structures and arrange a recovery point. Do not reset or recreate the database. The migration has not been applied to production.
+## Production database
 
-For local experimentation, build the frontend and use Wrangler's local D1 migration workflow with this configuration. Consult the installed Wrangler help for the exact command syntax. Verify the catalog and readiness endpoint in the local Worker afterward.
+The Worker configuration preserves the existing `campus-waymark-server` Worker, `campus-waymark` database ID and `DB` binding. New migrations are in `worker/migrations/0003_accounts_workspace.sql` and `0004_communities_moderation.sql`, after the existing catalog migrations.
 
-## Deployment
+Before remote migration:
 
-The build output is `dist`. The Worker configuration references that directory. Production deployment has not been performed. Before release, complete the account, permissions and data protection work, inspect the existing Worker configuration and bindings, and verify the resulting frontend and API against the intended environment. No DNS changes or live payment activation are included.
+1. Confirm the authenticated Cloudflare account and Worker/database names.
+2. Read the live D1 migration history and inspect the actual schema, especially whether account/community tables already exist.
+3. Take a recovery point and compare each pending migration with the live schema.
+4. Apply only pending additive migrations. Do not reset, recreate or rename the database or binding.
+5. Verify the schema, then deploy the Worker and assets.
 
-## API
+Registration currently trusts the selected OAU university context and immediately creates an active account. Add the configured email delivery and verification flow before opening general registration. The account API uses PBKDF2 password hashes, hashed session tokens, seven-day secure HttpOnly SameSite=Lax cookies, input bounds, origin checks and database-backed attempt throttles. These controls have not had an independent security review.
 
-- `GET /api/status` checks D1 connectivity.
-- `GET /api/catalog?university=...&area=...&q=...&limit=50&offset=0` returns published catalog entries. Query parameters are optional. The response includes `items` and `nextOffset`, which is null on the last page.
-- Other API paths return 404. Non-GET API requests return 405.
+## Roles and administration
 
-## Testing
+Community moderation checks `user_roles` for `platform_admin`, `university_admin` or `moderator` on the matching university. No administrator account is seeded automatically. Establish the first trusted operator through a separately reviewed, audited operational procedure after confirming the exact account and tenant. Do not grant roles from a public route.
 
-`npm test` runs model calculations, action ordering, directory searches, catalog metadata and Worker routing tests, including migrations against an in-memory SQLite database. These tests do not exercise a live D1 instance. `npm run typecheck` checks application types and `npm run build` produces the production frontend.
+Catalog rows support pending/published status and source and verification metadata. Public API reads return published rows only. No full remote catalog editor or user-management dashboard is currently exposed.
 
-## Outstanding work
+## Payments and external services
 
-Account registration, authenticated sessions, permission management, tenant isolation for private records, remote moderation, multi-user communities, notifications, payment integration, email delivery and independent security assessment remain outstanding. Turnstile, payment and email credentials have not been configured. No claim of regulatory compliance is made. The Nigeria Data Protection Act and retention, consent and deletion processes require specialist review before launch.
+Payment tables support provider references, transaction state and idempotent provider event identifiers. No provider credentials are set, and there are no live transaction initiation or webhook verification endpoints. Do not initiate or represent payments as verified until Paystack or Remita signing and server-side verification are implemented with test credentials first.
 
-## Troubleshooting
+Turnstile and email delivery are not configured. The PWA caches app assets only, not API responses or private account data.
 
-If the catalog is unavailable, check the Worker endpoint and whether the catalog migration exists in the intended local or production environment. If the workspace cannot save, check browser storage availability. If the app shows old content after a build, refresh and inspect the browser service worker update state.
+## Deployment verification
 
-## Local verification
+After deployment, verify the expected production URL, load the app shell, check `/api/status`, read the public catalog, register and sign in with a test account, sync and reload a harmless workspace record, then sign out. Test community isolation with accounts from different university tenants if more universities are enabled. Remove any test accounts and content afterward.
 
-The two catalog migrations were applied successfully to a separate local D1 state directory using:
-
-```powershell
-npm exec -- wrangler d1 migrations apply campus-waymark --local --persist-to .wrangler/waymark-verification --config worker/wrangler.jsonc
-```
-
-The local Worker startup attempt in this workspace failed because the build tool could not read a parent directory. The frontend preview and SQLite-backed catalog tests ran successfully. No remote D1 migration or deployment was performed.
-
-Browser checks covered academic entry dates and times, expense recording, local discussion replies, OAU directory search and mobile navigation at 390 × 844. Browser test records are labelled "Workflow test" in the local preview's browser storage.
+The reference URL `https://campus-waymark.pages.dev` is not proof of an active deployment. Confirm it directly after deployment and record the actual Worker URL and custom-domain state. Do not claim a production launch until remote migrations, deployment and smoke checks all succeed.

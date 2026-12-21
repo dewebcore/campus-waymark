@@ -6,6 +6,7 @@ import { campusDirectory, directoryEntry, orientationLinks, searchDirectory } fr
 import './style.css';
 
 type Page = 'overview' | Area | 'profile';
+type AccountUser = {id:string;email:string;name:string;faculty:string;department:string;level:string;university:string};
 const names: Record<Page,string> = { overview:'Overview',academic:'Academics',finance:'Finance',campus:'Campus guide',onboarding:'Fresher guide',community:'Community',opportunities:'Opportunities',announcements:'Announcements',actions:'Action centre',profile:'Profile & settings' };
 const paths: Record<Page,React.ReactNode> = {
  overview:<><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="3" y="14" width="8" height="7" rx="2"/><rect x="14" y="11" width="7" height="10" rx="2"/></>,
@@ -41,6 +42,8 @@ const storageKey = 'campus-waymark-workspace-v1';
 function load(): Workspace { try { const raw=localStorage.getItem(storageKey); if(raw) { const parsed=JSON.parse(raw); if(parsed.profile && Array.isArray(parsed.entries)) return parsed; } } catch {} return structuredClone(initialWorkspace); }
 function App() {
  const [workspace,setWorkspace]=useState<Workspace>(load);
+ const [account,setAccount]=useState<AccountUser|null>(null);
+ const [accountReady,setAccountReady]=useState(false);
  const [page,setPage]=useState<Page>('overview');
  const [editing,setEditing]=useState<Entry|null>(null);
  const [menu,setMenu]=useState(false);
@@ -52,6 +55,34 @@ function App() {
  const [connection,setConnection]=useState('Local workspace');
  const [nextOffset,setNextOffset]=useState<number|null>(null);
  const [loadingCatalog,setLoadingCatalog]=useState(false);
+ const apiBase=String(import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/,'');
+ useEffect(()=>{
+  let current=true;
+  fetch(apiBase+'/api/me',{credentials:'include'}).then(async response=>{
+   if(!response.ok)return null;
+   return await response.json() as {user:AccountUser&{entries:Entry[];readNoticeIds:string[]}};
+  }).then(result=>{
+   if(!current)return;
+   if(result?.user){
+    const user=result.user;
+    setAccount(user);
+    setWorkspace(old=>({profile:{name:user.name,university:user.university,faculty:user.faculty,department:user.department,level:user.level},
+      entries:[...user.entries,...old.entries.filter(local=>!user.entries.some(remote=>remote.id===local.id))],
+      readNoticeIds:[...new Set([...(user.readNoticeIds||[]),...(old.readNoticeIds||[])])]}));
+   }
+  }).catch(()=>{if(current)setConnection('Account service unavailable')})
+   .finally(()=>{if(current)setAccountReady(true)});
+  return()=>{current=false};
+ },[]);
+ useEffect(()=>{
+  if(!account||!accountReady)return;
+  const timer=window.setTimeout(()=>{
+   fetch(apiBase+'/api/workspace',{method:'PUT',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(workspace)})
+    .then(response=>{if(!response.ok)throw Error();setConnection('Account synced')})
+    .catch(()=>setConnection('Sync unavailable'));
+  },500);
+  return()=>window.clearTimeout(timer);
+ },[account,accountReady,workspace]);
  useEffect(()=>{try {localStorage.setItem(storageKey,JSON.stringify(workspace));} catch {setNotice('Storage is unavailable. Changes may not persist.');}},[workspace]);
  const catalogUrl=(offset:number)=>{
   const base=String(import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/,'');
@@ -136,7 +167,15 @@ function App() {
  <div className="dashboard-grid"><section className="panel"><div className="panel-head"><h3>Priority actions</h3><button className="text-button" onClick={()=>go('actions')}>View all →</button></div>{actions.length?actions.slice(0,4).map(row):<div className="empty">No open actions. Add a task or explore the fresher guide.</div>}</section>
  <section className="panel"><div className="panel-head"><h3>Quick access</h3></div>{(['academic','campus','opportunities','community'] as Area[]).map(p=><button className="quick" key={p} onClick={()=>go(p)}><span className="entry-icon"><Icon page={p}/></span><strong>{names[p]}</strong><span>→</span></button>)}</section></div>
  {highlights.length>0&&<section className="panel directory-list"><div className="panel-head"><h3>From your campus</h3><span className="meta">Matched to your profile</span></div>{highlights.map(row)}</section>}
- </>:page==='profile'?<><div className="eyebrow">WORKSPACE</div><h1>Profile & settings</h1><p className="sub">Set your academic context for this local workspace.</p><ProfileForm profile={workspace.profile} onSave={profile=>{setWorkspace(w=>({...w,profile}));setNotice('Profile saved.')}}/></>:
+ </>:page==='profile'?<><div className="eyebrow">WORKSPACE</div><h1>Profile & settings</h1><p className="sub">{account?'Your account syncs planner data to Campus Waymark.':'Create an account to save your planner across devices.'}</p>
+ <AccountPanel account={account} profile={workspace.profile} onAuthenticated={user=>{
+  setAccount(user);setWorkspace(old=>({profile:{name:user.name,university:user.university,faculty:user.faculty,department:user.department,level:user.level},
+   entries:[...user.entries,...old.entries.filter(local=>!user.entries.some(remote=>remote.id===local.id))],
+   readNoticeIds:[...new Set([...(user.readNoticeIds||[]),...(old.readNoticeIds||[])])]}));setAccountReady(true);setNotice('Signed in. Your workspace is syncing.');
+ }} onLogout={async()=>{
+  await fetch(apiBase+'/api/auth/logout',{method:'POST',credentials:'include'});setAccount(null);setNotice('You are signed out. This browser keeps its local workspace.');
+ }}/>
+ <ProfileForm profile={workspace.profile} lockedUniversity={!!account} onSave={profile=>{setWorkspace(w=>({...w,profile}));setNotice('Profile saved.')}}/></>:
  <><div className="eyebrow">STUDENT WORKSPACE</div><div className="page-title"><h1>{names[page]}</h1><button className="primary" onClick={()=>add(page)}>+ Add entry</button></div>
  <p className="sub">{descriptions[page]}</p>
  {page==='finance'&&<><div className="period-control"><label>Summary period <select value={period} onChange={e=>setPeriod(e.target.value as typeof period)}><option value="all">All time</option><option value="week">This week</option><option value="month">This month</option></select></label></div>
@@ -151,6 +190,7 @@ function App() {
  {page==='onboarding'&&<div className="progress">Checklist progress · {workspace.entries.filter(e=>e.area==='onboarding'&&e.status==='Completed').length} of {workspace.entries.filter(e=>e.area==='onboarding').length} completed</div>}
  {page==='onboarding'&&showOau&&<section className="panel directory-list"><div className="panel-head"><h3>OAU orientation sources</h3></div>{orientationLinks.map(link=><a className="quick" href={link.source} target="_blank" rel="noreferrer" key={link.title}><strong>{link.title}</strong><span>↗</span></a>)}</section>}
  {page==='actions'&&<section className="panel"><div className="panel-head"><h3>Connected priorities</h3></div>{actions.length?actions.map(row):<div className="empty">Your action centre is clear.</div>}</section>}
+ {page==='community'&&<CommunityPanel apiBase={apiBase} account={account} />}
  <div className="list-head"><h3>{page==='actions'?'Your tasks': 'Entries'}</h3><div className="list-filters"><select aria-label="Filter by category" value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="">All categories</option>{[...new Set([...blankCategory[page],...all.filter(e=>e.area===page).map(e=>e.category),...(page==='campus'&&showOau?campusDirectory.map(e=>e.category):[])])].map(c=><option key={c}>{c}</option>)}</select><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries" aria-label="Search entries"/></div></div>
  {page==='campus'&&showOau&&<section className="panel directory-list"><div className="panel-head"><h3>OAU directory</h3><span className="meta">{directoryResults.length} results</span></div>
  {directoryResults.length?directoryResults.map(item=><div className="entry" key={item.id}><div className="entry-icon"><Icon page="campus"/></div><div className="entry-body"><strong>{item.title}</strong><p>{item.detail}</p><div className="meta">{item.category} · <a href={item.source} target="_blank" rel="noreferrer">OAU source ↗</a></div><div className="row-actions"><button disabled={workspace.entries.some(e=>e.catalogId===item.id)} onClick={()=>save(directoryEntry(item))}>{workspace.entries.some(e=>e.catalogId===item.id)?'Saved':'Save to workspace'}</button></div></div></div>):<div className="empty">No directory matches.</div>}</section>}
@@ -173,9 +213,65 @@ const descriptions: Record<Area,string> = {
  announcements:'Keep important notices and their sources together.',
  actions:'Review tasks generated from your planner and manage personal reminders.'
 };
-function ProfileForm({profile,onSave}:{profile:Workspace['profile'];onSave:(p:Workspace['profile'])=>void}) {
+type Community = {id:string;area:string;title:string;course_code:string;description:string;member_count:number};
+type Post = {id:string;content:string;author:string;created_at:string;comment_count:number};
+function CommunityPanel({apiBase,account}:{apiBase:string;account:AccountUser|null}) {
+ const [communities,setCommunities]=useState<Community[]>([]),[selected,setSelected]=useState(''),[posts,setPosts]=useState<Post[]>([]),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+ const [showCreate,setShowCreate]=useState(false);
+ const request=async(path:string,init?:RequestInit)=>{const response=await fetch(apiBase+path,{...init,credentials:'include',headers:{'Content-Type':'application/json',...(init?.headers||{})}});const data=await response.json() as {error?:string;id?:string;items?:unknown[];community?:Community};if(!response.ok)throw Error(data.error||'Request failed.');return data;};
+ const refresh=async()=>{try{const data=await request('/api/communities');const items=(data.items||[]) as Community[];setCommunities(items);if(!items.some(c=>c.id===selected))setSelected(items[0]?.id||'');setError('')}catch(e){setError(e instanceof Error?e.message:'Community service unavailable.')}};
+ useEffect(()=>{if(account)void refresh()},[account?.id]);
+ useEffect(()=>{if(!selected)return;request('/api/communities/'+selected+'/posts').then(data=>setPosts((data.items||[]) as Post[])).catch(e=>setError(e instanceof Error?e.message:'Unable to load posts.'))},[selected]);
+ const submit=async(event:React.FormEvent<HTMLFormElement>,kind:'community'|'post')=>{event.preventDefault();if(!account){setError('Sign in to join or post in a community.');return}const form=event.currentTarget;setBusy(true);setError('');try{const values=new FormData(form);if(kind==='community'){const data=await request('/api/communities',{method:'POST',body:JSON.stringify({area:values.get('area'),title:values.get('title'),courseCode:values.get('courseCode'),description:values.get('description')})});await refresh();setSelected(String(data.id||''));setShowCreate(false)}else{await request('/api/communities/'+selected+'/posts',{method:'POST',body:JSON.stringify({content:values.get('content')})});form.reset();const data=await request('/api/communities/'+selected+'/posts');setPosts((data.items||[]) as Post[])}}catch(e){setError(e instanceof Error?e.message:'Request failed.')}finally{setBusy(false)}};
+ const join=async()=>{try{await request('/api/communities/'+selected+'/join',{method:'POST',body:'{}'});setError('Joined community. You can post now.')}catch(e){setError(e instanceof Error?e.message:'Unable to join.')}};
+ const report=async(post:Post)=>{const reason=window.prompt('What should a moderator review?');if(!reason?.trim())return;try{await request('/api/posts/'+post.id+'/report',{method:'POST',body:JSON.stringify({reason})});setError('Report sent to campus moderators.')}catch(e){setError(e instanceof Error?e.message:'Unable to send report.')}};
+ return <section className="panel directory-list"><div className="panel-head"><div><h3>Campus discussions</h3><span className="meta">Posts are visible to signed-in students at your university.</span></div><button className="text-button" onClick={()=>setShowCreate(!showCreate)}>{showCreate?'Cancel':'+ New community'}</button></div>
+ {!account&&<div className="notice">Sign in from Profile & settings to browse and join shared student communities.</div>}
+ {error&&<div className="notice" role="status">{error}</div>}
+ {showCreate&&<form className="form" onSubmit={e=>void submit(e,'community')}><label>Community type<select name="area"><option value="course">Course</option><option value="faculty">Faculty</option><option value="department">Department</option><option value="study_group">Study group</option></select></label><label>Title<input name="title" required maxLength={120}/></label><label>Course code (optional)<input name="courseCode" maxLength={40}/></label><label>Description<textarea name="description" maxLength={1000}/></label><button className="primary" disabled={busy}>Create community</button></form>}
+ {communities.length>0&&<div className="community-layout"><div className="community-list">{communities.map(c=><button key={c.id} className={'quick '+(selected===c.id?'community-selected':'')} onClick={()=>setSelected(c.id)}><strong>{c.title}</strong><span>{c.member_count} members</span></button>)}</div><div className="community-feed">{communities.find(c=>c.id===selected)&&<><h3>{communities.find(c=>c.id===selected)?.title}</h3><p className="meta">{communities.find(c=>c.id===selected)?.description}</p><div className="row-actions"><button onClick={()=>void join()}>Join community</button></div><form className="community-compose" onSubmit={e=>void submit(e,'post')}><label htmlFor="community-post">Start a discussion</label><textarea id="community-post" name="content" maxLength={8000} required placeholder="Share a question or useful update"/><button className="primary" disabled={busy||!account}>Post</button></form>{posts.length?posts.map(post=><article className="community-post" key={post.id}><strong>{post.author}</strong><span className="meta"> · {new Date(post.created_at).toLocaleDateString()}</span><p>{post.content}</p><button className="text-button" onClick={()=>void report(post)}>Report</button><CommunityThread apiBase={apiBase} postId={post.id} active={!!account}/></article>):<div className="empty">No posts yet. Start the discussion.</div>}</>}</div></div>}
+ {account&&communities.length===0&&!showCreate&&<div className="empty">No communities yet. Start one for your course or study group.</div>}
+ </section>;
+}
+function CommunityThread({apiBase,postId,active}:{apiBase:string;postId:string;active:boolean}) {
+ const [open,setOpen]=useState(false),[items,setItems]=useState<{id:string;author:string;content:string}[]>([]),[error,setError]=useState('');
+ const load=async()=>{const r=await fetch(apiBase+'/api/posts/'+postId+'/comments',{credentials:'include'});const data=await r.json() as {items?:{id:string;author:string;content:string}[];error?:string};if(!r.ok)throw Error(data.error||'Unable to load comments.');setItems(data.items||[])};
+ const toggle=async()=>{if(!open){try{await load();setError('')}catch(e){setError(e instanceof Error?e.message:'Unable to load comments.')}}setOpen(!open)};
+ const submit=async(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget;const content=String(new FormData(form).get('content')||'');const r=await fetch(apiBase+'/api/posts/'+postId+'/comments',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({content})});const data=await r.json() as {error?:string};if(!r.ok){setError(data.error||'Unable to post comment.');return}form.reset();try{await load();setError('')}catch(err){setError(err instanceof Error?err.message:'Unable to refresh comments.')}};
+ return <div className="community-thread"><button className="text-button" onClick={()=>void toggle()}>{open?'Hide':'View'} comments</button>{error&&<p className="meta" role="status">{error}</p>}{open&&<>{items.map(c=><p className="community-comment" key={c.id}><strong>{c.author}</strong> {c.content}</p>)}{active&&<form onSubmit={e=>void submit(e)}><label className="sr-only" htmlFor={'comment-'+postId}>Write a comment</label><input id={'comment-'+postId} name="content" required maxLength={4000} placeholder="Write a comment"/><button className="text-button">Reply</button></form>}</>}</div>;
+}
+function AccountPanel({account,profile,onAuthenticated,onLogout}:{account:AccountUser|null;profile:Workspace['profile'];onAuthenticated:(user:AccountUser&{entries:Entry[];readNoticeIds:string[]})=>void;onLogout:()=>Promise<void>}) {
+ const [mode,setMode]=useState<'login'|'register'>('login');
+ const [error,setError]=useState('');
+ const [busy,setBusy]=useState(false);
+ if(account)return <section className="panel account-card"><div><span className="pill">Signed in</span><h2>{account.name}</h2><p>{account.email}</p><p className="meta">{account.university} · {account.department||'Department not set'}</p></div><button className="danger" onClick={()=>void onLogout()}>Sign out</button></section>;
+ const submit=async(event:React.FormEvent<HTMLFormElement>)=>{
+  event.preventDefault();setBusy(true);setError('');
+  const form=new FormData(event.currentTarget);
+  const payload:Record<string,string>={email:String(form.get('email')||''),password:String(form.get('password')||'')};
+  if(mode==='register')Object.assign(payload,{name:String(form.get('name')||''),faculty:String(form.get('faculty')||''),department:String(form.get('department')||''),level:String(form.get('level')||''),university:profile.university});
+  try{
+   const response=await fetch(String(import.meta.env.VITE_API_URL||window.location.origin).replace(/\/$/,'')+'/api/auth/'+(mode==='login'?'login':'register'),{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+   const result=await response.json() as {user?:AccountUser&{entries:Entry[];readNoticeIds:string[]};error?:string};
+   if(!response.ok||!result.user)throw Error(result.error||'Unable to sign in.');
+   onAuthenticated(result.user);
+  }catch(e){setError(e instanceof Error?e.message:'Account service unavailable.');}
+  finally{setBusy(false);}
+ };
+ return <section className="panel account-panel"><div className="panel-head"><h2>{mode==='login'?'Sign in':'Create your student account'}</h2><span className="meta">Private planner sync</span></div>
+ <form className="form" onSubmit={submit}>
+ {mode==='register'&&<><label>Full name<input name="name" required maxLength={100}/></label><label>Faculty<input name="faculty" required maxLength={160} defaultValue={profile.faculty}/></label><label>Department<input name="department" required maxLength={160} defaultValue={profile.department}/></label><label>Academic level<input name="level" required maxLength={40} defaultValue={profile.level}/></label></>}
+ <label>Email<input name="email" type="email" autoComplete="email" required maxLength={254}/></label>
+ <label>Password<input name="password" type="password" autoComplete={mode==='login'?'current-password':'new-password'} required minLength={mode==='register'?12:1} maxLength={128}/>{mode==='register'&&<span className="meta">Use at least 12 characters.</span>}</label>
+ {error&&<div className="notice" role="alert">{error}</div>}
+ <button className="primary" disabled={busy}>{busy?'Working…':mode==='login'?'Sign in':'Create account'}</button>
+ <button className="text-button" type="button" onClick={()=>{setError('');setMode(mode==='login'?'register':'login')}}>{mode==='login'?'New here? Create an account':'Already have an account? Sign in'}</button>
+ <p className="meta">Use a personal device. Account recovery by email is not available yet.</p>
+ </form></section>;
+}
+function ProfileForm({profile,lockedUniversity,onSave}:{profile:Workspace['profile'];lockedUniversity:boolean;onSave:(p:Workspace['profile'])=>void}) {
  const [draft,setDraft]=useState(profile);
- return <form className="panel form" onSubmit={e=>{e.preventDefault();onSave(draft)}}>{(['name','university','faculty','department','level'] as const).map(k=><label key={k}>{k[0].toUpperCase()+k.slice(1)}<input required={k==='name'||k==='university'} value={draft[k]} onChange={e=>setDraft({...draft,[k]:e.target.value})}/></label>)}<button className="primary">Save profile</button><p className="meta">This workspace is stored in this browser. Avoid entering sensitive information on shared devices.</p></form>
+ return <form className="panel form" onSubmit={e=>{e.preventDefault();onSave(draft)}}>{(['name','university','faculty','department','level'] as const).map(k=><label key={k}>{k[0].toUpperCase()+k.slice(1)}<input required={k==='name'||k==='university'} readOnly={k==='university'&&lockedUniversity} value={draft[k]} onChange={e=>setDraft({...draft,[k]:e.target.value})}/></label>)}<button className="primary">Save profile</button><p className="meta">Planner entries stay in this browser while signed out.</p></form>
 }
 function EntryEditor({entry,onSave,onClose,onRemove,existing}:{entry:Entry;onSave:(e:Entry)=>void;onClose:()=>void;onRemove:(id:string)=>void;existing:boolean}) {
  const [draft,setDraft]=useState(entry);

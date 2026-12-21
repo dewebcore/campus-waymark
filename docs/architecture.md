@@ -1,22 +1,25 @@
 # Architecture
 
-## Application
+## Application and data ownership
 
-The React application uses a shared navigation shell and a local workspace model. The model calculates planned balances and outstanding obligations and derives action items from dated entries and onboarding tasks. Entries can be edited, completed, dismissed or removed. Profile information and entries are stored in browser local storage.
+The React client uses a local workspace model for academic schedules and assessments, personal finance tracking, onboarding, opportunity tracking, campus saves and action items. Browser local storage supports signed-out use. When signed in, the client syncs the workspace through the Worker and stores each account's JSON workspace on its own user record. Workspace writes are validated and scoped to the authenticated user and university.
 
-The Worker handles public catalog reads and a database readiness endpoint. Other requests are delegated to the Worker assets binding. The catalog is filtered by university and optionally by area. Only published catalog records are returned. The D1 migrations define the catalog, lookup index and editorial metadata. Catalog results support pagination and text filtering. Publication and verification are separate fields.
+The Worker serves the frontend assets, published institutional catalog, account routes and university-scoped community routes. D1 stores accounts, session token hashes, catalog content, communities, memberships, posts, comments, reports, administrative role assignments, audit records, notifications and payment state. Queries use prepared statements. The registration and login endpoints use password hashing, secure session cookies and attempt throttling.
 
-## Data model
+## University content and provenance
 
-Catalog fields are id, university, area, title, detail, source, status and updated_at. Supported UI areas are academic, finance, campus, onboarding, community, opportunities, announcements and actions. Published catalog content is public. Personal financial data should never be placed in the public catalog.
+Catalog rows carry a source, verification label, status, publication timestamp, targeting fields and optional editorial attribution. Public catalog reads include only `Published` rows. The UI keeps local personal entries separate from catalog results. The bundled OAU directory is an attributed list of public names and links. It does not claim surveyed map coordinates or verified walking directions.
 
-Local entries have an id, area, title, detail, date, category, status, amount and source. Local data is specific to a browser and has no account synchronization. The starter checklist is personal guidance and carries no official status.
+Community content is limited to the account's university. A student joins before posting or commenting. Reports record the reporter, target and reason. Moderator actions require a matching university role (or a platform role) and write an audit entry. Role bootstrap and a complete administration console remain to be configured.
 
-## Boundaries
+## Personal finance
 
-The catalog does not yet provide remote submissions, moderation or a multi-user social service. Personal planning operations are local. Payment processing, messaging and institutional integrations are absent. A production design requires a separate review of identity, permissions, tenancy, data protection and operational controls before private data is introduced.
+The finance module is a planning tool for a student's own estimates. Budgets, income, expenses and obligations are planner entries. It does not custody money or initiate payments. D1 payment tables provide a starting record and event model for future provider integrations, but there are no live payment or webhook routes until provider credentials and verification rules are configured.
 
-## Public OAU directory
+## PWA and offline behavior
 
-The bundled directory in src/oau.ts uses the university’s public faculty navigation and links to its source. It contains names and faculty relationships, not surveyed coordinates or walking directions. The orientation links lead to university pages. Directory entries can be saved locally. The listing was checked on 20 December 2026 and should be refreshed periodically.
+The web manifest and service worker make the app installable and cache its built shell assets. API requests are not cached. Navigation can fall back to the cached app shell when the network is unavailable. Planner changes are held in local storage and account sync requires a connection.
 
+## Remaining integration boundary
+
+The application does not yet deliver email verification or password recovery messages, configure Turnstile, bootstrap a trusted administrator, or provide a complete administrative dashboard. Those workflows need an email and Cloudflare configuration. University portal access and private institutional systems are not used. A release owner must inspect and apply the migrations against the actual D1 state before deploying the new API.
