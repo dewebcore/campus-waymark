@@ -36,13 +36,9 @@ function Protected({action,apiBase,title,label,children,onSubmit}:{action:'recov
   const [token,setToken]=useState(''),[version,setVersion]=useState(0),{busy,run,status}=useTask();
   const submit=(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget,values=new FormData(form);
     void run(async()=>{try{const result=await onSubmit(values,token);form.reset();return result}finally{setToken('');setVersion(v=>v+1)}})};
-  return <form className="form" onSubmit={submit}><h3>{title}</h3>{children}<TurnstileChallenge key={version} apiBase={apiBase} action={action} onToken={setToken}/>{status}<button className="primary" disabled={busy||!token}>{busy?'Working…':label}</button></form>;
+  return <form className="form" onSubmit={submit}><h3>{title}</h3>{children}<TurnstileChallenge key={version} apiBase={apiBase} action={action} onToken={setToken}/>{status}<button className="primary" aria-busy={busy} disabled={busy||!token}>{busy?'Working…':label}</button></form>;
 }
-function PasswordInput(props:React.ComponentProps<'input'>) {
-  const [visible,setVisible]=useState(false);
-  return <span className="password-input-row"><input {...props} type={visible?'text':'password'}/><button className="password-toggle" type="button" aria-label={visible?'Hide password':'Show password'} aria-pressed={visible} onClick={()=>setVisible(value=>!value)}>{visible?'Hide':'Show'}</button></span>;
-}
-const newPasswordField=<label>New password<PasswordInput name="newPassword" autoComplete="new-password" required minLength={12} maxLength={128}/></label>;
+const newPasswordField=<label>New password<input name="newPassword" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/></label>;
 
 export function RecoveryPanel({apiBase}:{apiBase:string}) {
   const emailEnabled=useEmailRecovery(apiBase);
@@ -60,14 +56,14 @@ export function RecoveryPanel({apiBase}:{apiBase:string}) {
 export function EmailVerification({apiBase}:{apiBase:string}) {
   const enabled=useEmailRecovery(apiBase),{busy,run,status}=useTask();
   if(!enabled)return null;
-  return <section className="panel account-panel"><h3>Email recovery</h3><p className="meta">Verify your address to receive recovery links.</p>{status}<button className="primary" disabled={busy} onClick={()=>void run(()=>api<{message:string}>(apiBase+'/api/auth/email/verify',{}).then(d=>d.message))}>Send verification link</button></section>;
+  return <section className="panel account-panel"><h3>Email recovery</h3><p className="meta">Verify your address to receive recovery links.</p>{status}<button className="primary" aria-busy={busy} disabled={busy} onClick={()=>void run(()=>api<{message:string}>(apiBase+'/api/auth/email/verify',{}).then(d=>d.message))}>Send verification link</button></section>;
 }
 export function OwnerClaim({apiBase}:{apiBase:string}) {
   return <section className="panel account-panel"><Protected apiBase={apiBase} action="owner-claim" title="Claim platform ownership" label="Claim once" onSubmit={(v,turnstileToken)=>api<{message:string}>(apiBase+'/api/bootstrap/claim',{email:v.get('email'),password:v.get('password'),secret:v.get('secret'),turnstileToken}).then(d=>d.message)}>
     <p className="meta">Register your account first, then enter its details and the bootstrap secret.</p>
     <label>Email<input name="email" type="email" required maxLength={254}/></label>
-    <label>Account password<PasswordInput name="password" autoComplete="current-password" required maxLength={128}/></label>
-    <label>Bootstrap secret<PasswordInput name="secret" autoComplete="off" required maxLength={256}/></label>
+    <label>Account password<input name="password" type="password" autoComplete="current-password" required maxLength={128}/></label>
+    <label>Bootstrap secret<input name="secret" type="password" autoComplete="off" required maxLength={256}/></label>
   </Protected></section>;
 }
 export function AdminRecovery({apiBase}:{apiBase:string}) {
@@ -80,7 +76,7 @@ export function AdminRecovery({apiBase}:{apiBase:string}) {
     <label><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/> I confirmed this person through the university’s trusted offline process</label>
     {status}
     {issued&&<div className="notice"><p>Hand this to the person through the trusted channel. It expires at {new Date(issued.expiresAt).toLocaleTimeString()}.</p><code style={{wordBreak:'break-all',userSelect:'all'}}>{issued.token}</code><div className="row-actions"><button type="button" onClick={()=>setIssued(null)}>I have delivered it, hide</button></div></div>}
-    <button className="primary" disabled={busy||!confirmed}>Create recovery code</button>
+    <button className="primary" aria-busy={busy} disabled={busy||!confirmed}>Create recovery code</button>
   </form>;
 }
 
@@ -106,7 +102,7 @@ export function PaymentsPanel({apiBase,signedIn}:{apiBase:string;signedIn:boolea
   if(!data||!data.enabled&&!data.payments.length)return <>{status}</>;
   const start=(itemId:string)=>run(async()=>{const d=await api<{checkoutUrl:string}>(apiBase+'/api/payments',{itemId});window.location.assign(d.checkoutUrl);return 'Opening Paystack…'});
   return <section className="panel directory-list"><div className="panel-head"><h3>Payments</h3>{data.testMode&&<span className="pill">Test mode</span>}</div>{status}
-    {data.items.map(item=><div className="quick" key={item.id}><strong>{item.label}</strong><button className="primary" disabled={busy} onClick={()=>void start(item.id)}>Pay {amount(item.amountMinor,item.currency)}</button></div>)}
+    {data.items.map(item=><div className="quick" key={item.id}><strong>{item.label}</strong><button className="primary" aria-busy={busy} disabled={busy} onClick={()=>void start(item.id)}>Pay {amount(item.amountMinor,item.currency)}</button></div>)}
     {data.payments.map(p=><article className="community-post" key={p.reference}><strong>{p.purpose}</strong> <span className="pill">{labels[p.status]||p.status}</span><p className="meta">{amount(p.amountMinor,p.currency)} · {new Date(p.createdAt).toLocaleDateString()} · {p.reference}</p>{['pending','failed','cancelled'].includes(p.status)&&<button className="text-button" disabled={busy} onClick={()=>void check(p.reference,'verify')}>Check status</button>}</article>)}
   </section>;
 }
@@ -117,4 +113,13 @@ export function AdminPayments({apiBase}:{apiBase:string}) {
   useEffect(()=>{load().catch(()=>{})},[load]);
   if(!items.length)return null;
   return <div><h3>Unconfirmed payments</h3>{status}{items.map(p=><article className="community-post" key={p.reference}><strong>{p.name} · {p.purpose}</strong><p className="meta">{p.email} · {amount(p.amount_minor,p.currency)} · {labels[p.status]||p.status} · {p.reference}</p><button className="text-button" disabled={busy} onClick={()=>void run(async()=>{const r=await api<{status:string;needsReview:boolean}>(apiBase+'/api/payments/'+p.reference+'/verify',{});await load();return r.needsReview?'Provider details do not match this record. See the audit log.':'Status: '+(labels[r.status]||r.status)})}>Verify with Paystack</button></article>)}</div>;
+}
+
+// Action centre view: only payments that still need the student's attention.
+export function PaymentsAttention({apiBase,signedIn}:{apiBase:string;signedIn:boolean}) {
+  const [items,setItems]=useState<Payment[]|null>(null),{busy,run,status}=useTask();
+  const load=useCallback(()=>api<Payments>(apiBase+'/api/payments').then(d=>setItems(d.payments.filter(p=>['pending','failed','cancelled'].includes(p.status)))).catch(()=>setItems([])),[apiBase]);
+  useEffect(()=>{if(signedIn)void load();else setItems(null)},[signedIn,load]);
+  if(!signedIn||!items?.length)return null;
+  return <section className="panel"><div className="panel-head"><h3>Payments needing attention</h3></div>{status}{items.map(p=><article className="community-post" key={p.reference}><strong>{p.purpose}</strong> <span className="pill">{labels[p.status]||p.status}</span><p className="meta">{amount(p.amountMinor,p.currency)} · {p.reference}</p><button className="text-button" disabled={busy} aria-busy={busy} onClick={()=>void run(async()=>{const r=await api<{status:string}>(apiBase+'/api/payments/'+p.reference+'/verify',{});await load();return 'Payment status: '+(labels[r.status]||r.status)})}>Check status</button></article>)}</section>;
 }

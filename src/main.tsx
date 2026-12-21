@@ -1,16 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { actionItems, areas, financePeriodEntries, financeSummary, initialWorkspace, localDate, makeEntry, money, spendingBreakdown, type Area, type Entry, type Workspace } from './model';
+import { actionItems, areas, financePeriodEntries, financeSummary, initialWorkspace, localDate, makeEntry, money, spendingBreakdown, type AccountUser, type Area, type Entry, type Workspace } from './model';
+import { Skeleton, useAsk, useDialogFocus, useMedia, useToasts } from './ui';
+import { CommunityPanel } from './communities';
 import { catalogEntry, relevantCatalog, type CatalogRecord } from './catalog';
 import { campusDirectory, directoryEntry, orientationLinks, searchDirectory } from './oau';
-import { AdminPayments, AdminRecovery, EmailVerification, OwnerClaim, PaymentsPanel, RecoveryPanel, entryLink } from './account';
+import { TurnstileChallenge } from './turnstile';
+import { AdminPayments, AdminRecovery, EmailVerification, PaymentsAttention, OwnerClaim, PaymentsPanel, RecoveryPanel, entryLink, paymentReturn } from './account';
 import './style.css';
 
 type Page = 'overview' | Area | 'profile';
-type AccountUser = {id:string;email:string;name:string;faculty:string;department:string;level:string;university:string;roles?:string[]};
-type CampusMapConfig = {name:string;map_center_lat:number|null;map_center_lon:number|null;map_zoom:number;map_center_status:string;map_center_source:string};
-type TurnstileWidget = {render:(element:HTMLElement,options:{sitekey:string;action:string;callback:(token:string)=>void;'expired-callback':()=>void;'error-callback':()=>void})=>string;remove:(id:string)=>void};
-declare global { interface Window { turnstile?:TurnstileWidget } }
 const names: Record<Page,string> = { overview:'Overview',academic:'Academics',finance:'Finance',campus:'Campus guide',onboarding:'Fresher guide',community:'Community',opportunities:'Opportunities',announcements:'Announcements',actions:'Action centre',profile:'Profile & settings' };
 const paths: Record<Page,React.ReactNode> = {
  overview:<><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="3" y="14" width="8" height="7" rx="2"/><rect x="14" y="11" width="7" height="10" rx="2"/></>,
@@ -26,10 +25,6 @@ const paths: Record<Page,React.ReactNode> = {
 };
 function Icon({page}:{page:Page}) { return <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[page]}</svg> }
 function Mark() { return <svg className="mark" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#d3ed91"/><path d="M9 27 18 10l5 10 4-7 5 14H9Z" fill="#173d35"/><path d="m15 27 5-10 5 10" stroke="#d3ed91" strokeWidth="2" fill="none"/></svg> }
-function PasswordInput(props:React.ComponentProps<'input'>) {
- const [visible,setVisible]=useState(false);
- return <span className="password-input-row"><input {...props} type={visible?'text':'password'}/><button className="password-toggle" type="button" aria-label={visible?'Hide password':'Show password'} aria-pressed={visible} onClick={()=>setVisible(value=>!value)}>{visible?'Hide':'Show'}</button></span>;
-}
 function CampusArt() { return <svg className="campus-art" viewBox="0 0 440 210" fill="none" aria-hidden="true">
  <circle cx="319" cy="54" r="43" fill="#d4eb94" opacity=".88"/><path d="M0 172c78-34 112-15 174-22s108-29 266-3v63H0z" fill="#709f77"/>
  <path d="M0 188c101-34 165-18 244-20s131-20 196-12v54H0z" fill="#487d60"/>
@@ -47,13 +42,17 @@ const blankCategory: Record<Area,string[]> = {
  onboarding:['Personal checklist'],community:['Study group','Question','Discussion','Resource','Reply'],opportunities:['Scholarship','Internship','Training','Event','Other'],announcements:['Personal note'],actions:['Task','Reminder']
 };
 const storageKey = 'campus-waymark-workspace-v1';
+const ownerKey = 'campus-waymark-workspace-owner';
+// Never merge one account's locally cached planner into another account on a shared device.
+function mergeAccount(old:Workspace,user:AccountUser&{entries:Entry[];readNoticeIds:string[]}):Workspace {
+ let owner:string|null=null;try{owner=localStorage.getItem(ownerKey);localStorage.setItem(ownerKey,user.id)}catch{}
+ const local=owner&&owner!==user.id?{entries:[] as Entry[],readNoticeIds:[] as string[]}:old;
+ return {profile:{name:user.name,university:user.university,faculty:user.faculty,department:user.department,level:user.level},
+  entries:[...user.entries,...local.entries.filter(mine=>!user.entries.some(remote=>remote.id===mine.id))],
+  readNoticeIds:[...new Set([...(user.readNoticeIds||[]),...(local.readNoticeIds||[])])]};
+}
 const manualQuestion = 'What private phrase did you choose for manual student verification?';
 const workerApiOrigin = 'https://campus-waymark-server.dewebcore.workers.dev';
-function mapUrls(map:CampusMapConfig) {
- const lat=map.map_center_lat!,lon=map.map_center_lon!,span=0.04*2**(15-map.map_zoom);
- const params=new URLSearchParams({bbox:[lon-span,lat-span,lon+span,lat+span].join(','),layer:'mapnik',marker:lat+','+lon});
- return {embed:'https://www.openstreetmap.org/export/embed.html?'+params.toString(),full:'https://www.openstreetmap.org/?mlat='+lat+'&mlon='+lon+'#map='+map.map_zoom+'/'+lat+'/'+lon};
-}
 function getApiOrigin() {
  const configured=String(import.meta.env.VITE_API_URL||'').replace(/\/$/,'');
  if(configured)return configured;
@@ -65,21 +64,27 @@ function App() {
  const [workspace,setWorkspace]=useState<Workspace>(load);
  const [account,setAccount]=useState<AccountUser|null>(null);
  const [accountReady,setAccountReady]=useState(false);
- const [page,setPage]=useState<Page>(entryLink?'profile':'overview');
+ const [page,setPage]=useState<Page>(entryLink?'profile':paymentReturn?'finance':'overview');
  const [editing,setEditing]=useState<Entry|null>(null);
+ const confirmDialog=useAsk();
  const [menu,setMenu]=useState(false);
  const [query,setQuery]=useState('');
  const [categoryFilter,setCategoryFilter]=useState('');
  const [period,setPeriod]=useState<'all'|'week'|'month'>('all');
- const [notice,setNotice]=useState('');
+ const toasts=useToasts();
+ const setNotice=useCallback((text:string)=>{if(text)toasts.push(text,/unable|unavailable|failed|may not persist|not sent/i.test(text)?'error':'success')},[toasts.push]);
+ const [sync,setSync]=useState<'local'|'saving'|'saved'|'error'>('local');
+ const revRef=useRef(0),dirtyRef=useRef(false),skipDirtyRef=useRef(false),inflightRef=useRef(false),retriesRef=useRef(0),deletedRef=useRef(new Set<string>()),workspaceRef=useRef<Workspace>(null as unknown as Workspace);
+ const [retryTick,setRetryTick]=useState(0),[catalogTick,setCatalogTick]=useState(0),[catalogFailed,setCatalogFailed]=useState(false);
+ const mobile=useMedia('(max-width:720px)');
  const [catalog,setCatalog]=useState<Entry[]>([]);
  const [connection,setConnection]=useState('Local workspace');
  const [nextOffset,setNextOffset]=useState<number|null>(null);
  const [loadingCatalog,setLoadingCatalog]=useState(false);
  const [universities,setUniversities]=useState<string[]>([]);
- const [universityMaps,setUniversityMaps]=useState<Record<string,CampusMapConfig>>({});
  const apiBase=getApiOrigin();
- useEffect(()=>{let current=true;fetch(apiBase+'/api/universities').then(async response=>{if(!response.ok)throw Error();return await response.json() as {items?:CampusMapConfig[]}}).then(data=>{if(current){const items=data.items||[];setUniversities(items.map(item=>String(item.name||'')).filter(Boolean));setUniversityMaps(Object.fromEntries(items.map(item=>[item.name,item])))}}).catch(()=>{if(current)setNotice('University list is unavailable. You can still use the local planner.')});return()=>{current=false}},[apiBase]);
+ workspaceRef.current=workspace;
+ useEffect(()=>{let current=true;fetch(apiBase+'/api/universities').then(async response=>{if(!response.ok)throw Error();return await response.json() as {items?:{name?:string}[]}}).then(data=>{if(current)setUniversities((data.items||[]).map(item=>String(item.name||'')).filter(Boolean))}).catch(()=>{if(current)setNotice('University list is unavailable. You can still use the local planner.')});return()=>{current=false}},[apiBase]);
  useEffect(()=>{
   let current=true;
   fetch(apiBase+'/api/me',{credentials:'include'}).then(async response=>{
@@ -89,24 +94,57 @@ function App() {
    if(!current)return;
    if(result?.user){
     const user=result.user;
+    revRef.current=user.workspaceRev||0;
     setAccount(user);
-    setWorkspace(old=>({profile:{name:user.name,university:user.university,faculty:user.faculty,department:user.department,level:user.level},
-      entries:[...user.entries,...old.entries.filter(local=>!user.entries.some(remote=>remote.id===local.id))],
-      readNoticeIds:[...new Set([...(user.readNoticeIds||[]),...(old.readNoticeIds||[])])]}));
+    setWorkspace(old=>mergeAccount(old,user));
    }
   }).catch(()=>{if(current)setConnection('Account service unavailable')})
    .finally(()=>{if(current)setAccountReady(true)});
   return()=>{current=false};
  },[]);
+ // Local first: every change is on this device at once. Signed in changes are then pushed with a
+ // revision check, retried with backoff on failure, and merged (never overwritten) on conflict.
+ useEffect(()=>{if(!account||!accountReady)return;if(skipDirtyRef.current){skipDirtyRef.current=false;return}dirtyRef.current=true},[workspace]);
  useEffect(()=>{
-  if(!account||!accountReady)return;
-  const timer=window.setTimeout(()=>{
-   fetch(apiBase+'/api/workspace',{method:'PUT',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(workspace)})
-    .then(response=>{if(!response.ok)throw Error();setConnection('Account synced')})
-    .catch(()=>setConnection('Sync unavailable'));
-  },500);
+  if(!account||!accountReady||!dirtyRef.current)return;
+  setSync('saving');
+  const timer=window.setTimeout(async()=>{
+   if(inflightRef.current){setRetryTick(t=>t+1);return}
+   inflightRef.current=true;const snapshot=workspaceRef.current;
+   try{
+    const response=await fetch(apiBase+'/api/workspace',{method:'PUT',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({...snapshot,baseRev:revRef.current})});
+    if(response.status===409){
+     const remote=await response.json() as {workspaceRev:number;entries:Entry[];readNoticeIds:string[]};
+     revRef.current=remote.workspaceRev;
+     setWorkspace(w=>({...w,entries:[...remote.entries.filter(r=>!deletedRef.current.has(r.id)&&!w.entries.some(l=>l.id===r.id)),...w.entries],readNoticeIds:[...new Set([...(remote.readNoticeIds||[]),...(w.readNoticeIds||[])])]}));
+     setNotice('Merged changes saved from another device.');return;
+    }
+    if(!response.ok)throw Error();
+    const saved=await response.json() as {workspaceRev:number};
+    revRef.current=saved.workspaceRev;retriesRef.current=0;
+    if(workspaceRef.current===snapshot){dirtyRef.current=false;setSync('saved')}
+   }catch{
+    setSync('error');
+    window.setTimeout(()=>setRetryTick(t=>t+1),Math.min(30000,2000*2**Math.min(retriesRef.current++,4)));
+   }finally{inflightRef.current=false}
+  },600);
   return()=>window.clearTimeout(timer);
- },[account,accountReady,workspace]);
+ },[account,accountReady,workspace,retryTick]);
+ // Pick up changes made on another device when the tab regains focus, but only when nothing is waiting to upload.
+ useEffect(()=>{
+  if(!account)return;
+  const refresh=async()=>{
+   if(document.visibilityState==='hidden')return;
+   if(dirtyRef.current){setRetryTick(t=>t+1);return}
+   try{
+    const response=await fetch(apiBase+'/api/me',{credentials:'include'});if(!response.ok)return;
+    const {user}=await response.json() as {user:AccountUser&{entries:Entry[];readNoticeIds:string[]}};
+    if((user.workspaceRev||0)>revRef.current&&!dirtyRef.current){revRef.current=user.workspaceRev||0;skipDirtyRef.current=true;setWorkspace(w=>({profile:{...w.profile,name:user.name,faculty:user.faculty,department:user.department,level:user.level},entries:user.entries,readNoticeIds:user.readNoticeIds||[]}));setNotice('Updated from your account.')}
+   }catch{}
+  };
+  document.addEventListener('visibilitychange',refresh);window.addEventListener('online',refresh);
+  return()=>{document.removeEventListener('visibilitychange',refresh);window.removeEventListener('online',refresh)};
+ },[account?.id,apiBase]);
  useEffect(()=>{try {localStorage.setItem(storageKey,JSON.stringify(workspace));} catch {setNotice('Storage is unavailable. Changes may not persist.');}},[workspace]);
  const catalogUrl=(offset:number)=>{
   const base=getApiOrigin();
@@ -119,15 +157,15 @@ function App() {
  useEffect(()=>{
   if (!import.meta.env.PROD && !import.meta.env.VITE_API_URL) return;
   let current=true;
-  setCatalog([]);setNextOffset(null);setLoadingCatalog(true);
+  setCatalog([]);setNextOffset(null);setLoadingCatalog(true);setCatalogFailed(false);
   const timer=window.setTimeout(()=>{
    fetch(catalogUrl(0)).then(r=>{if(!r.ok) throw Error();return r.json() as Promise<{items:CatalogRecord[];nextOffset:number|null}>})
     .then(d=>{if(current){setCatalog(decodeCatalog(d.items));setNextOffset(d.nextOffset);setConnection('Catalog connected')}})
-    .catch(()=>{if(current)setConnection('Catalog unavailable')})
+    .catch(()=>{if(current){setConnection('Catalog unavailable');setCatalogFailed(true)}})
     .finally(()=>{if(current)setLoadingCatalog(false)});
   },200);
   return()=>{current=false;window.clearTimeout(timer)};
- },[workspace.profile.university,workspace.profile.faculty,workspace.profile.department,page,query]);
+ },[workspace.profile.university,workspace.profile.faculty,workspace.profile.department,page,query,catalogTick]);
  const loadMore=async()=>{
   if(nextOffset===null||loadingCatalog)return;
   setLoadingCatalog(true);
@@ -146,13 +184,11 @@ function App() {
  const periodSummary=financeSummary(periodEntries);
  const spending=spendingBreakdown(periodEntries);
  const showOau=workspace.profile.university.trim().toLowerCase()==='obafemi awolowo university';
- const campusMap=universityMaps[workspace.profile.university];
- const campusMapLinks=campusMap&&campusMap.map_center_lat!==null&&campusMap.map_center_lon!==null?mapUrls(campusMap):null;
  const directoryResults=showOau?searchDirectory(campusDirectory,query,categoryFilter):[];
  const save=(entry:Entry)=>{setWorkspace(w=>({...w,entries:w.entries.some(e=>e.id===entry.id)?w.entries.map(e=>e.id===entry.id?entry:e):[...w.entries,entry]}));setEditing(null);setNotice('Saved to your workspace.');};
  const change=(id:string,status:string)=>{setWorkspace(w=>({...w,entries:w.entries.map(e=>e.id===id?{...e,status,snoozedUntil:undefined}:e)}));setNotice('Updated your workspace.')};
  const snooze=(id:string)=>{const next=new Date();next.setDate(next.getDate()+1);setWorkspace(w=>({...w,entries:w.entries.map(e=>e.id===id?{...e,snoozedUntil:next.toISOString().slice(0,10)}:e)}));setNotice('Reminder snoozed until tomorrow.')};
- const remove=(id:string)=>{setWorkspace(w=>({...w,entries:w.entries.filter(e=>e.id!==id&&e.parentId!==id)}));setEditing(null);setNotice('Entry removed.')};
+ const remove=(id:string)=>{workspace.entries.filter(e=>e.id===id||e.parentId===id).forEach(e=>deletedRef.current.add(e.id));setWorkspace(w=>({...w,entries:w.entries.filter(e=>e.id!==id&&e.parentId!==id)}));setEditing(null);setNotice('Entry removed.')};
  const saveCatalog=(e:Entry)=>{
   const id=crypto.randomUUID();
   const copy={...e,id,catalogId:e.id,status:'Open',progress:e.area==='opportunities'?'Saved':undefined};
@@ -171,19 +207,18 @@ function App() {
  {personal(e)&&<div className="row-actions"><button onClick={()=>setEditing(e)}>Edit</button>{!['Completed','Dismissed'].includes(e.status)&&<><button onClick={()=>change(e.id,'Completed')}>Complete</button><button onClick={()=>snooze(e.id)}>Snooze</button></>}{(e.area==='actions'||e.area==='onboarding')&&<button onClick={()=>change(e.id,'Dismissed')}>Dismiss</button>}{e.area==='announcements'&&e.catalogId&&<button onClick={()=>readNotice(e.catalogId!)}>{workspace.readNoticeIds?.includes(e.catalogId)?'Read':'Mark as read'}</button>}</div>}
  {e.area==='community'&&!e.parentId&&<div className="thread">
   {workspace.entries.filter(r=>r.parentId===e.id).map(r=><div className="reply" key={r.id}><p>{r.detail||r.title}</p><button className="text-button" onClick={()=>setEditing(r)}>Edit reply</button></div>)}
-  <button className="text-button" onClick={()=>setEditing(makeEntry('community',{parentId:e.id,category:'Reply',title:'Reply to '+e.title}))}>Add personal reply</button>
  </div>}
  </div></div>;
  return <div className="shell">
- <header className="mobile-bar"><button onClick={()=>setMenu(!menu)} aria-label="Toggle navigation">☰</button><Mark/><strong>Campus Waymark</strong></header>
+ <header className="mobile-bar"><button onClick={()=>setMenu(!menu)} aria-label="Toggle navigation" aria-expanded={menu}>☰</button><Mark/><strong>Campus Waymark</strong></header>
  {menu&&<button className="scrim" aria-label="Close navigation" onClick={()=>setMenu(false)}/>}
- <aside className={'sidebar '+(menu?'shown':'')}><div className="brand"><Mark/><div><strong>Campus Waymark</strong><small>STUDENT WORKSPACE</small></div></div>
+ <aside className={'sidebar '+(menu?'shown':'')} {...(mobile&&!menu?{inert:''} as object:{})}><div className="brand"><Mark/><div><strong>Campus Waymark</strong><small>STUDENT WORKSPACE</small></div></div>
  <div className="nav-label">WORKSPACE</div><nav>{(['overview','actions','academic','finance'] as Page[]).map(nav)}</nav>
  <div className="nav-label">EXPLORE</div><nav>{(['campus','onboarding','community','opportunities','announcements'] as Page[]).map(nav)}</nav>
- <div className="side-bottom">{nav('profile')}<div className="side-note"><span className="dot"/>{connection}</div></div></aside>
+ <div className="side-bottom">{nav('profile')}<div className="side-note" role="status"><span className={'dot '+(sync==='error'?'bad':sync==='saving'||!accountReady?'busy':'')}/><span>{!accountReady?'Checking your account…':account?(sync==='saving'?'Saving to your account…':sync==='error'?'Not synced yet. Saved on this device.':'Synced to your account'):'Saved on this device'}{sync==='error'&&<> <button className="text-button" onClick={()=>setRetryTick(t=>t+1)}>Retry</button></>}<small>{connection}</small></span></div></div></aside>
  <main><div className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{names[page]}</b></div><div className="top-actions"><button className="text-button" onClick={()=>go('announcements')}>Notices{unread.length?' · '+unread.length:''}</button><button className="avatar" onClick={()=>go('profile')} aria-label="Open profile">{workspace.profile.name.charAt(0).toUpperCase()}</button></div></div>
+ <div className="topline" role="progressbar" aria-label="Loading" hidden={accountReady&&!loadingCatalog&&sync!=='saving'}/>
  <div className="content">
- {notice&&<div role="status" className="notice">{notice}</div>}
  {page==='overview'?<>
  <section className="hero"><div className="hero-copy"><div className="eyebrow light">YOUR STUDENT WORKSPACE</div><h1>Welcome, {workspace.profile.name}.</h1><p>Your university experience, connected. Keep your plans, priorities and campus life in one place.</p><button className="hero-button" onClick={()=>go('actions')}>Open action centre <span>→</span></button></div><CampusArt/></section>
  <div className="section-head"><div><div className="eyebrow">YOUR WORKSPACE</div><h2>At a glance</h2></div><button className="text-button" onClick={()=>go('profile')}>Edit profile →</button></div>
@@ -192,25 +227,23 @@ function App() {
  <button onClick={()=>go('finance')}><span className="stat-icon blue"><Icon page="finance"/></span><small>Planned balance</small><strong>{money(summary.remaining)}</strong><em>View finance →</em></button></div>
  <div className="dashboard-grid"><section className="panel"><div className="panel-head"><h3>Priority actions</h3><button className="text-button" onClick={()=>go('actions')}>View all →</button></div>{actions.length?actions.slice(0,4).map(row):<div className="empty">No open actions. Add a task or explore the fresher guide.</div>}</section>
  <section className="panel"><div className="panel-head"><h3>Quick access</h3></div>{(['academic','campus','opportunities','community'] as Area[]).map(p=><button className="quick" key={p} onClick={()=>go(p)}><span className="entry-icon"><Icon page={p}/></span><strong>{names[p]}</strong><span>→</span></button>)}</section></div>
+ {loadingCatalog&&!highlights.length&&<section className="panel directory-list" aria-busy="true"><div className="panel-head"><h3>From your campus</h3></div><Skeleton rows={2}/></section>}
  {highlights.length>0&&<section className="panel directory-list"><div className="panel-head"><h3>From your campus</h3><span className="meta">Matched to your profile</span></div>{highlights.map(row)}</section>}
  </>:page==='profile'?<><div className="eyebrow">WORKSPACE</div><h1>Profile & settings</h1><p className="sub">{account?'Your account syncs planner data to Campus Waymark.':'Create an account to save your planner across devices.'}</p>
  <AccountPanel account={account} profile={workspace.profile} universities={universities} onAuthenticated={user=>{
-  setAccount(user);setWorkspace(old=>({profile:{name:user.name,university:user.university,faculty:user.faculty,department:user.department,level:user.level},
-   entries:[...user.entries,...old.entries.filter(local=>!user.entries.some(remote=>remote.id===local.id))],
-   readNoticeIds:[...new Set([...(user.readNoticeIds||[]),...(old.readNoticeIds||[])])]}));setAccountReady(true);setNotice('Signed in. Your workspace is syncing.');
+  revRef.current=user.workspaceRev||0;setAccount(user);setWorkspace(old=>mergeAccount(old,user));setAccountReady(true);setNotice('Signed in. Your workspace is syncing.');
  }} onLogout={async()=>{
-  await fetch(apiBase+'/api/auth/logout',{method:'POST',credentials:'include'});setAccount(null);setNotice('You are signed out. This browser keeps its local workspace.');
+  await fetch(apiBase+'/api/auth/logout',{method:'POST',credentials:'include'});setAccount(null);dirtyRef.current=false;revRef.current=0;setSync('local');setNotice('You are signed out. This browser keeps its local workspace.');
  }}/>
- {account&&(account.roles||[]).some(role=>['platform_admin','university_admin','moderator'].includes(role))&&<AdminConsole apiBase={apiBase} roles={account.roles||[]} universities={universities} currentUniversity={account.university} mapConfig={universityMaps} onMapSaved={map=>setUniversityMaps(old=>({...old,[map.name]:map}))}/>}
- <RecoveryPanel apiBase={apiBase}/>
- {account&&<EmailVerification apiBase={apiBase}/>}
- <OwnerClaim apiBase={apiBase}/>
- {account&&(account.roles||[]).some(role=>['platform_admin','university_admin'].includes(role))&&<><AdminRecovery apiBase={apiBase}/><AdminPayments apiBase={apiBase}/></>}
- <PaymentsPanel apiBase={apiBase} signedIn={!!account}/>
+ {account&&(account.roles||[]).some(role=>['platform_admin','university_admin','moderator'].includes(role))&&<AdminConsole apiBase={apiBase} roles={account.roles||[]} universities={universities}/>}
  {account&&<PasswordChangeForm apiBase={apiBase}/>}
+ {account&&<EmailVerification apiBase={apiBase}/>}
+ {(!account||entryLink?.kind==='verify-email')&&<RecoveryPanel apiBase={apiBase}/>}
+ {entryLink?.kind==='owner-claim'&&<OwnerClaim apiBase={apiBase}/>}
  <ProfileForm profile={workspace.profile} lockedUniversity={!!account} universities={universities} onSave={profile=>{setWorkspace(w=>({...w,profile}));setNotice('Profile saved.')}}/></>:
- <><div className="eyebrow">STUDENT WORKSPACE</div><div className="page-title"><h1>{names[page]}</h1><button className="primary" onClick={()=>add(page)}>+ Add entry</button></div>
+ <><div className="eyebrow">STUDENT WORKSPACE</div><div className="page-title"><h1>{names[page]}</h1>{page!=='community'&&<button className="primary" onClick={()=>add(page)}>+ Add entry</button>}</div>
  <p className="sub">{descriptions[page]}</p>
+ {page==='finance'&&<PaymentsPanel apiBase={apiBase} signedIn={!!account}/>}
  {page==='finance'&&<><div className="period-control"><label>Summary period <select value={period} onChange={e=>setPeriod(e.target.value as typeof period)}><option value="all">All time</option><option value="week">This week</option><option value="month">This month</option></select></label></div>
  <div className="stats finance-stats">{[['Income',periodSummary.income],['Spent',periodSummary.spent],['After obligations',periodSummary.projected]].map(([label,n])=><div className="stat" key={String(label)}><small>{label}</small><strong>{money(Number(n))}</strong></div>)}</div>
  {period!=='all'&&<p className="meta">Only dated financial entries are included in this period.</p>}
@@ -223,69 +256,33 @@ function App() {
  {page==='onboarding'&&<div className="progress">Checklist progress · {workspace.entries.filter(e=>e.area==='onboarding'&&e.status==='Completed').length} of {workspace.entries.filter(e=>e.area==='onboarding').length} completed</div>}
  {page==='onboarding'&&showOau&&<section className="panel directory-list"><div className="panel-head"><h3>OAU orientation sources</h3></div>{orientationLinks.map(link=><a className="quick" href={link.source} target="_blank" rel="noreferrer" key={link.title}><strong>{link.title}</strong><span>↗</span></a>)}</section>}
  {page==='actions'&&<section className="panel"><div className="panel-head"><h3>Connected priorities</h3></div>{actions.length?actions.map(row):<div className="empty">Your action centre is clear.</div>}</section>}
- {page==='community'&&<CommunityPanel apiBase={apiBase} account={account} />}
- <div className="list-head"><h3>{page==='actions'?'Your tasks': 'Entries'}</h3><div className="list-filters"><select aria-label="Filter by category" value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="">All categories</option>{[...new Set([...blankCategory[page],...all.filter(e=>e.area===page).map(e=>e.category),...(page==='campus'&&showOau?campusDirectory.map(e=>e.category):[])])].map(c=><option key={c}>{c}</option>)}</select><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries" aria-label="Search entries"/></div></div>
- {page==='campus'&&campusMapLinks&&campusMap&&<section className="panel campus-map-panel"><div className="panel-head"><div><h3>Explore {campusMap.name}</h3><span className="meta">Pan and zoom to explore mapped campus roads and places.</span></div><a className="text-button" href={campusMapLinks.full} target="_blank" rel="noreferrer">Open full map ↗</a></div><iframe className="campus-map-frame" src={campusMapLinks.embed} title={'Interactive OpenStreetMap centered on '+campusMap.name} loading="lazy" allowFullScreen/><p className="map-note">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a>. {campusMap.map_center_status==='institution-verified'&&campusMap.map_center_source?<><a href={campusMap.map_center_source} target="_blank" rel="noreferrer">University map source ↗</a>. </>:<>Campus center has not been confirmed by a university operator. </>}Community-mapped building names and paths may be incomplete; check campus signs for current access and routes.</p></section>}
- {page==='campus'&&(!campusMap||!campusMapLinks)&&<section className="panel map-unavailable"><h3>Campus map center not configured</h3><p>The map center for {workspace.profile.university} has not been set by an operator. A university administrator can configure it in University operations.</p></section>}
+ {page==='community'&&<CommunityPanel apiBase={apiBase} account={account} toast={toasts.push}/>}
+ {(page!=='community'||displayEntries.length>0)&&<><div className="list-head"><h3>{page==='actions'?'Your tasks':page==='community'?'Your saved notes':'Entries'}</h3><div className="list-filters"><select aria-label="Filter by category" value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="">All categories</option>{[...new Set([...blankCategory[page],...all.filter(e=>e.area===page).map(e=>e.category),...(page==='campus'&&showOau?campusDirectory.map(e=>e.category):[])])].map(c=><option key={c}>{c}</option>)}</select><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries" aria-label="Search entries"/></div></div>
  {page==='campus'&&showOau&&<section className="panel directory-list"><div className="panel-head"><h3>OAU directory</h3><span className="meta">{directoryResults.length} results</span></div>
  {directoryResults.length?directoryResults.map(item=><div className="entry" key={item.id}><div className="entry-icon"><Icon page="campus"/></div><div className="entry-body"><strong>{item.title}</strong><p>{item.detail}</p><div className="meta">{item.category} · <a href={item.source} target="_blank" rel="noreferrer">OAU source ↗</a></div><div className="row-actions"><button disabled={workspace.entries.some(e=>e.catalogId===item.id)} onClick={()=>save(directoryEntry(item))}>{workspace.entries.some(e=>e.catalogId===item.id)?'Saved':'Save to workspace'}</button></div></div></div>):<div className="empty">No directory matches.</div>}</section>}
- <section className="panel">{displayEntries.length?displayEntries.map(row):<div className="empty">No entries yet. Add an entry to start organising this area.</div>}</section>
- {loadingCatalog&&<p role="status" className="meta">Loading catalog…</p>}
+ <section className="panel">{displayEntries.length?displayEntries.map(row):<div className="empty">{query||categoryFilter?'No entries match your search.':'No entries yet. Add an entry to start organising this area.'}</div>}</section></>}
+ {page==='actions'&&<PaymentsAttention apiBase={apiBase} signedIn={!!account}/>}
+ {loadingCatalog&&<div role="status" aria-label="Loading catalog"><Skeleton rows={2}/></div>}
+ {catalogFailed&&<div className="notice" role="alert">Campus content could not be loaded. Your own entries are unaffected. <button className="text-button" onClick={()=>setCatalogTick(t=>t+1)}>Retry</button></div>}
  {nextOffset!==null&&<button className="text-button load-more" onClick={loadMore} disabled={loadingCatalog}>Load more catalog entries</button>}
  </>}
+ {toasts.host}
  <footer>Campus Waymark · Independent student workspace · {workspace.profile.university}</footer>
  </div></main>
- {editing&&<EntryEditor entry={editing} onSave={save} onClose={()=>setEditing(null)} onRemove={remove} existing={personal(editing)}/>}
+ {editing&&<EntryEditor entry={editing} onSave={save} onClose={()=>setEditing(null)} onRemove={id=>void confirmDialog.ask('Remove this entry? This cannot be undone.',true).then(ok=>{if(ok)remove(id)})} existing={personal(editing)}/>}
+ {confirmDialog.dialog}
  </div>
 }
 const descriptions: Record<Area,string> = {
  academic:'Organise courses, lectures, assessments, resources and important dates.',
  finance:'Track your own budgets, expenses and obligations. Figures are personal estimates.',
- campus:'Explore the interactive OAU map, browse the campus directory, and save useful places to your workspace.',
+ campus:'Save locations and directions with their source for future reference.',
  onboarding:'Track your personal onboarding tasks. Confirm formal requirements with the university.',
- community:'Organise study groups, questions and replies in this browser. Shared discussions are not connected yet.',
+ community:'Join course, faculty, department and study group communities at your university and take part in discussions.',
  opportunities:'Save opportunities and track deadlines using their original sources.',
  announcements:'Keep important notices and their sources together.',
  actions:'Review tasks generated from your planner and manage personal reminders.'
 };
-type Community = {id:string;area:string;title:string;course_code:string;description:string;member_count:number};
-type Post = {id:string;content:string;author:string;created_at:string;comment_count:number};
-function CommunityPanel({apiBase,account}:{apiBase:string;account:AccountUser|null}) {
- const [communities,setCommunities]=useState<Community[]>([]),[selected,setSelected]=useState(''),[posts,setPosts]=useState<Post[]>([]),[error,setError]=useState(''),[busy,setBusy]=useState(false);
- const [showCreate,setShowCreate]=useState(false);
- const request=async(path:string,init?:RequestInit)=>{const response=await fetch(apiBase+path,{...init,credentials:'include',headers:{'Content-Type':'application/json',...(init?.headers||{})}});const data=await response.json() as {error?:string;id?:string;items?:unknown[];community?:Community};if(!response.ok)throw Error(data.error||'Request failed.');return data;};
- const refresh=async()=>{try{const data=await request('/api/communities');const items=(data.items||[]) as Community[];setCommunities(items);if(!items.some(c=>c.id===selected))setSelected(items[0]?.id||'');setError('')}catch(e){setError(e instanceof Error?e.message:'Community service unavailable.')}};
- useEffect(()=>{if(account)void refresh()},[account?.id]);
- useEffect(()=>{if(!selected)return;request('/api/communities/'+selected+'/posts').then(data=>setPosts((data.items||[]) as Post[])).catch(e=>setError(e instanceof Error?e.message:'Unable to load posts.'))},[selected]);
- const submit=async(event:React.FormEvent<HTMLFormElement>,kind:'community'|'post')=>{event.preventDefault();if(!account){setError('Sign in to join or post in a community.');return}const form=event.currentTarget;setBusy(true);setError('');try{const values=new FormData(form);if(kind==='community'){const data=await request('/api/communities',{method:'POST',body:JSON.stringify({area:values.get('area'),title:values.get('title'),courseCode:values.get('courseCode'),description:values.get('description')})});await refresh();setSelected(String(data.id||''));setShowCreate(false)}else{await request('/api/communities/'+selected+'/posts',{method:'POST',body:JSON.stringify({content:values.get('content')})});form.reset();const data=await request('/api/communities/'+selected+'/posts');setPosts((data.items||[]) as Post[])}}catch(e){setError(e instanceof Error?e.message:'Request failed.')}finally{setBusy(false)}};
- const join=async()=>{try{await request('/api/communities/'+selected+'/join',{method:'POST',body:'{}'});setError('Joined community. You can post now.')}catch(e){setError(e instanceof Error?e.message:'Unable to join.')}};
- const report=async(post:Post)=>{const reason=window.prompt('What should a moderator review?');if(!reason?.trim())return;try{await request('/api/posts/'+post.id+'/report',{method:'POST',body:JSON.stringify({reason})});setError('Report sent to campus moderators.')}catch(e){setError(e instanceof Error?e.message:'Unable to send report.')}};
- return <section className="panel directory-list"><div className="panel-head"><div><h3>Campus discussions</h3><span className="meta">Posts are visible to signed-in students at your university.</span></div><button className="text-button" onClick={()=>setShowCreate(!showCreate)}>{showCreate?'Cancel':'+ New community'}</button></div>
- {!account&&<div className="notice">Sign in from Profile & settings to browse and join shared student communities.</div>}
- {error&&<div className="notice" role="status">{error}</div>}
- {showCreate&&<form className="form" onSubmit={e=>void submit(e,'community')}><label>Community type<select name="area"><option value="course">Course</option><option value="faculty">Faculty</option><option value="department">Department</option><option value="study_group">Study group</option></select></label><label>Title<input name="title" required maxLength={120}/></label><label>Course code (optional)<input name="courseCode" maxLength={40}/></label><label>Description<textarea name="description" maxLength={1000}/></label><button className="primary" disabled={busy}>Create community</button></form>}
- {communities.length>0&&<div className="community-layout"><div className="community-list">{communities.map(c=><button key={c.id} className={'quick '+(selected===c.id?'community-selected':'')} onClick={()=>setSelected(c.id)}><strong>{c.title}</strong><span>{c.member_count} members</span></button>)}</div><div className="community-feed">{communities.find(c=>c.id===selected)&&<><h3>{communities.find(c=>c.id===selected)?.title}</h3><p className="meta">{communities.find(c=>c.id===selected)?.description}</p><div className="row-actions"><button onClick={()=>void join()}>Join community</button></div><form className="community-compose" onSubmit={e=>void submit(e,'post')}><label htmlFor="community-post">Start a discussion</label><textarea id="community-post" name="content" maxLength={8000} required placeholder="Share a question or useful update"/><button className="primary" disabled={busy||!account}>Post</button></form>{posts.length?posts.map(post=><article className="community-post" key={post.id}><strong>{post.author}</strong><span className="meta"> · {new Date(post.created_at).toLocaleDateString()}</span><p>{post.content}</p><button className="text-button" onClick={()=>void report(post)}>Report</button><CommunityThread apiBase={apiBase} postId={post.id} active={!!account}/></article>):<div className="empty">No posts yet. Start the discussion.</div>}</>}</div></div>}
- {account&&communities.length===0&&!showCreate&&<div className="empty">No communities yet. Start one for your course or study group.</div>}
- </section>;
-}
-function CommunityThread({apiBase,postId,active}:{apiBase:string;postId:string;active:boolean}) {
- const [open,setOpen]=useState(false),[items,setItems]=useState<{id:string;author:string;content:string}[]>([]),[error,setError]=useState('');
- const load=async()=>{const r=await fetch(apiBase+'/api/posts/'+postId+'/comments',{credentials:'include'});const data=await r.json() as {items?:{id:string;author:string;content:string}[];error?:string};if(!r.ok)throw Error(data.error||'Unable to load comments.');setItems(data.items||[])};
- const toggle=async()=>{if(!open){try{await load();setError('')}catch(e){setError(e instanceof Error?e.message:'Unable to load comments.')}}setOpen(!open)};
- const submit=async(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget;const content=String(new FormData(form).get('content')||'');const r=await fetch(apiBase+'/api/posts/'+postId+'/comments',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({content})});const data=await r.json() as {error?:string};if(!r.ok){setError(data.error||'Unable to post comment.');return}form.reset();try{await load();setError('')}catch(err){setError(err instanceof Error?err.message:'Unable to refresh comments.')}};
- return <div className="community-thread"><button className="text-button" onClick={()=>void toggle()}>{open?'Hide':'View'} comments</button>{error&&<p className="meta" role="status">{error}</p>}{open&&<>{items.map(c=><p className="community-comment" key={c.id}><strong>{c.author}</strong> {c.content}</p>)}{active&&<form onSubmit={e=>void submit(e)}><label className="sr-only" htmlFor={'comment-'+postId}>Write a comment</label><input id={'comment-'+postId} name="content" required maxLength={4000} placeholder="Write a comment"/><button className="text-button">Reply</button></form>}</>}</div>;
-}
-function TurnstileChallenge({apiBase,action,onToken}:{apiBase:string;action:'login'|'register'|'manual-check'|'password-change';onToken:(token:string)=>void}) {
- const host=useRef<HTMLDivElement>(null),[siteKey,setSiteKey]=useState(''),[error,setError]=useState('');
- useEffect(()=>{let alive=true;fetch(apiBase+'/api/config').then(r=>r.json()).then(data=>{if(alive)setSiteKey(String((data as {turnstileSiteKey?:string}).turnstileSiteKey||''))}).catch(()=>{if(alive)setError('Security check configuration could not load.')});return()=>{alive=false}},[apiBase]);
- useEffect(()=>{
-  if(!siteKey||!host.current)return;let widgetId:string|undefined,script=document.querySelector<HTMLScriptElement>('script[data-waymark-turnstile]'),created=false;
-  const render=()=>{if(window.turnstile&&host.current){widgetId=window.turnstile.render(host.current,{sitekey:siteKey,action,callback:onToken,'expired-callback':()=>onToken(''),'error-callback':()=>{onToken('');setError('Security check failed to load. Refresh and try again.')}})}};
-  if(window.turnstile)render();else if(script){script.addEventListener('load',render)}else{script=document.createElement('script');script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';script.async=true;script.defer=true;script.dataset.waymarkTurnstile='true';script.addEventListener('load',render);script.addEventListener('error',()=>setError('Cloudflare security check could not load.'));document.head.appendChild(script);created=true}
-  return()=>{if(script)script.removeEventListener('load',render);if(widgetId&&window.turnstile)window.turnstile.remove(widgetId);if(created&&script&&!window.turnstile)script.remove()};
- },[siteKey,action,onToken]);
- return <div className="turnstile-box"><div ref={host}/>{!siteKey&&!error&&<span className="meta">Loading Cloudflare security check…</span>}{error&&<span className="meta" role="status">{error}</span>}</div>;
-}
 function AccountPanel({account,profile,universities,onAuthenticated,onLogout}:{account:AccountUser|null;profile:Workspace['profile'];universities:string[];onAuthenticated:(user:AccountUser&{entries:Entry[];readNoticeIds:string[]})=>void;onLogout:()=>Promise<void>}) {
  const [mode,setMode]=useState<'login'|'register'|'verify'>('login'),[error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[token,setToken]=useState(''),[challengeVersion,setChallengeVersion]=useState(0);
  const [selectedUniversity,setSelectedUniversity]=useState(profile.university);
@@ -314,41 +311,40 @@ function AccountPanel({account,profile,universities,onAuthenticated,onLogout}:{a
  <form className="form" onSubmit={submit}>
  {mode==='register'&&<><label>University<select name="university" required value={universities.includes(selectedUniversity)?selectedUniversity:''} onChange={e=>setSelectedUniversity(e.target.value)}><option value="" disabled>Select your university</option>{universities.map(name=><option key={name} value={name}>{name}</option>)}</select>{universities.length===0&&<span className="meta">University options could not load. Try again when online.</span>}</label><label>Full name<input name="name" required maxLength={100}/></label><label>Faculty<input name="faculty" required maxLength={160} defaultValue={profile.faculty}/></label><label>Department<input name="department" required maxLength={160} defaultValue={profile.department}/></label><label>Academic level<input name="level" required maxLength={40} defaultValue={profile.level}/></label></>}
  <label>Email<input name="email" type="email" autoComplete="email" required maxLength={254}/></label>
- {mode!=='verify'&&<label>Password<PasswordInput name="password" autoComplete={mode==='login'?'current-password':'new-password'} required minLength={mode==='register'?12:1} maxLength={128}/>{mode==='register'&&<span className="meta">Use at least 12 characters.</span>}</label>}
- {mode!=='login'&&<label>{manualQuestion}<PasswordInput name="securityAnswer" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use a unique phrase, not a biographical fact. It is hashed and used only as one manual review signal; it cannot approve or unlock an account.</span></label>}
+ {mode!=='verify'&&<label>Password<input name="password" type="password" autoComplete={mode==='login'?'current-password':'new-password'} required minLength={mode==='register'?12:1} maxLength={128}/>{mode==='register'&&<span className="meta">Use at least 12 characters.</span>}</label>}
+ {mode!=='login'&&<label>{manualQuestion}<input name="securityAnswer" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use a unique phrase, not a biographical fact. It is hashed and used only as one manual review signal; it cannot approve or unlock an account.</span></label>}
  <TurnstileChallenge key={mode+challengeVersion} apiBase={apiBase} action={challengeAction} onToken={setToken}/>
  {message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}
- <button className="primary" disabled={busy||!token||(mode==='register'&&universities.length===0)}>{busy?'Working…':mode==='login'?'Sign in':mode==='register'?'Submit for manual review':'Check verification details'}</button>
+ <button className="primary" aria-busy={busy} disabled={busy||!token||(mode==='register'&&universities.length===0)}>{busy?'Working…':mode==='login'?'Sign in':mode==='register'?'Submit for manual review':'Check verification details'}</button>
  <button className="text-button" type="button" onClick={()=>{setError('');setMessage('');setToken('');setMode(mode==='login'?'register':'login')}}>{mode==='login'?'New here? Create an account':'Back to sign in'}</button>
  {mode==='login'&&<button className="text-button" type="button" onClick={()=>{setError('');setMessage('');setMode('verify')}}>Check manual verification</button>}
- <p className="meta">Registration requires a manual student check. Email delivery and automated password recovery are not used.</p>
+ <p className="meta">Registration requires a manual student check. Forgot your password? Ask your university administrator for a recovery code, then use the recovery form below.</p>
  </form></section>;
 }
 function PasswordChangeForm({apiBase}:{apiBase:string}) {
  const [token,setToken]=useState(''),[version,setVersion]=useState(0),[message,setMessage]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const submit=async(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget;if(!token){setError('Complete the Cloudflare security check first.');return}const values=new FormData(form);setBusy(true);setError('');setMessage('');try{const response=await fetch(apiBase+'/api/auth/password/change',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({currentPassword:values.get('currentPassword'),newPassword:values.get('newPassword'),turnstileToken:token})});const data=await response.json() as {error?:string;message?:string};if(!response.ok)throw Error(data.error||'Unable to change password.');setMessage(data.message||'Password changed.');form.reset()}catch(err){setError(err instanceof Error?err.message:'Unable to change password.')}finally{setToken('');setVersion(v=>v+1);setBusy(false)}};
- return <section className="panel account-panel"><div className="panel-head"><h2>Password</h2><span className="meta">Change your account password</span></div><form className="form" onSubmit={submit}><label>Current password<PasswordInput name="currentPassword" autoComplete="current-password" required maxLength={128}/></label><label>New password<PasswordInput name="newPassword" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use at least 12 characters.</span></label><TurnstileChallenge key={version} apiBase={apiBase} action="password-change" onToken={setToken}/>{message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}<button className="primary" disabled={busy||!token}>{busy?'Working…':'Change password'}</button></form></section>;
+ return <section className="panel account-panel"><div className="panel-head"><h2>Password</h2><span className="meta">Change your account password</span></div><form className="form" onSubmit={submit}><label>Current password<input name="currentPassword" type="password" autoComplete="current-password" required maxLength={128}/></label><label>New password<input name="newPassword" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use at least 12 characters.</span></label><TurnstileChallenge key={version} apiBase={apiBase} action="password-change" onToken={setToken}/>{message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}<button className="primary" aria-busy={busy} disabled={busy||!token}>{busy?'Working…':'Change password'}</button></form></section>;
 }
 type VerificationRequest={request_id:string;user_id:string;name:string;email:string;faculty:string;department:string;level:string;university:string;security_question_passed_at:string;submitted_at:string};
 type ContentReport={id:string;target_type:string;target_id:string;reason:string;status:string;created_at:string;reporter:string;university:string;target_content:string};
-function AdminConsole({apiBase,roles,universities,currentUniversity,mapConfig,onMapSaved}:{apiBase:string;roles:string[];universities:string[];currentUniversity:string;mapConfig:Record<string,CampusMapConfig>;onMapSaved:(map:CampusMapConfig)=>void}) {
- const [verification,setVerification]=useState<VerificationRequest[]>([]),[reports,setReports]=useState<ContentReport[]>([]),[catalogItems,setCatalogItems]=useState<CatalogRecord[]>([]),[name,setName]=useState(''),[slug,setSlug]=useState(''),[catalogUniversity,setCatalogUniversity]=useState(''),[catalogTitle,setCatalogTitle]=useState(''),[catalogDetail,setCatalogDetail]=useState(''),[catalogSource,setCatalogSource]=useState(''),[catalogArea,setCatalogArea]=useState<Area>('announcements'),[operatorEmail,setOperatorEmail]=useState(''),[operatorUniversity,setOperatorUniversity]=useState(''),[operatorRole,setOperatorRole]=useState('moderator'),[mapUniversity,setMapUniversity]=useState(currentUniversity),[mapLatitude,setMapLatitude]=useState(''),[mapLongitude,setMapLongitude]=useState(''),[mapZoom,setMapZoom]=useState('15'),[mapSource,setMapSource]=useState(''),[mapVerified,setMapVerified]=useState(false),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0);
+function AdminConsole({apiBase,roles,universities}:{apiBase:string;roles:string[];universities:string[]}) {
+ const {ask,dialog}=useAsk(),[loadingQueues,setLoadingQueues]=useState(true);
+ const [verification,setVerification]=useState<VerificationRequest[]>([]),[reports,setReports]=useState<ContentReport[]>([]),[catalogItems,setCatalogItems]=useState<CatalogRecord[]>([]),[name,setName]=useState(''),[slug,setSlug]=useState(''),[catalogUniversity,setCatalogUniversity]=useState(''),[catalogTitle,setCatalogTitle]=useState(''),[catalogDetail,setCatalogDetail]=useState(''),[catalogSource,setCatalogSource]=useState(''),[catalogArea,setCatalogArea]=useState<Area>('announcements'),[operatorEmail,setOperatorEmail]=useState(''),[operatorUniversity,setOperatorUniversity]=useState(''),[operatorRole,setOperatorRole]=useState('moderator'),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0);
  const [identityConfirmed,setIdentityConfirmed]=useState<Record<string,boolean>>({});
  const platform=roles.includes('platform_admin'),canReview=platform||roles.includes('university_admin'),canModerate=canReview||roles.includes('moderator');
- useEffect(()=>{const config=mapConfig[platform?mapUniversity:currentUniversity];if(config){setMapLatitude(config.map_center_lat===null?'':String(config.map_center_lat));setMapLongitude(config.map_center_lon===null?'':String(config.map_center_lon));setMapZoom(String(config.map_zoom));setMapSource(config.map_center_source||'');setMapVerified(config.map_center_status==='institution-verified')}},[mapConfig,mapUniversity,currentUniversity,platform]);
- useEffect(()=>{let current=true;const load=async(path:string)=>{const response=await fetch(apiBase+path,{credentials:'include'});if(response.status===403)return [] as never[];const data=await response.json() as {items?:never[];error?:string};if(!response.ok)throw Error(data.error||'Unable to load operator queue.');return data.items||[]};Promise.all([load('/api/admin/verification'),load('/api/admin/reports'),load('/api/admin/catalog')]).then(([v,r,c])=>{if(current){setVerification(v as VerificationRequest[]);setReports(r as ContentReport[]);setCatalogItems(c as CatalogRecord[])}}).catch(error=>{if(current)setMessage(error instanceof Error?error.message:'Operator queue unavailable.')});return()=>{current=false}},[apiBase,refresh]);
+ useEffect(()=>{let current=true;const load=async(path:string)=>{const response=await fetch(apiBase+path,{credentials:'include'});if(response.status===403)return [] as never[];const data=await response.json() as {items?:never[];error?:string};if(!response.ok)throw Error(data.error||'Unable to load operator queue.');return data.items||[]};Promise.all([load('/api/admin/verification'),load('/api/admin/reports'),load('/api/admin/catalog')]).then(([v,r,c])=>{if(current){setVerification(v as VerificationRequest[]);setReports(r as ContentReport[]);setCatalogItems(c as CatalogRecord[])}}).catch(error=>{if(current)setMessage(error instanceof Error?error.message:'Operator queue unavailable.')}).finally(()=>{if(current)setLoadingQueues(false)});return()=>{current=false}},[apiBase,refresh]);
  const review=async(path:string,payload:Record<string,unknown>)=>{setBusy(true);setMessage('');try{const response=await fetch(apiBase+path,{method:'PATCH',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const data=await response.json() as {error?:string};if(!response.ok)throw Error(data.error||'Review action failed.');setMessage('Review saved and recorded in the audit log.');setRefresh(value=>value+1)}catch(error){setMessage(error instanceof Error?error.message:'Review action failed.')}finally{setBusy(false)}};
  const provision=async(event:React.FormEvent<HTMLFormElement>)=>{event.preventDefault();setBusy(true);setMessage('');try{const response=await fetch(apiBase+'/api/admin/universities',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,slug})});const data=await response.json() as {error?:string};if(!response.ok)throw Error(data.error||'Unable to provision university.');setName('');setSlug('');setMessage('University tenant created. Add reviewed content and operators before opening registration.')}catch(error){setMessage(error instanceof Error?error.message:'Unable to provision university.')}finally{setBusy(false)}};
  const submitCatalog=async(event:React.FormEvent<HTMLFormElement>)=>{event.preventDefault();setBusy(true);setMessage('');try{const response=await fetch(apiBase+'/api/admin/catalog',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({university:platform?catalogUniversity:undefined,area:catalogArea,title:catalogTitle,detail:catalogDetail,source:catalogSource})});const data=await response.json() as {error?:string};if(!response.ok)throw Error(data.error||'Unable to submit catalog item.');setCatalogTitle('');setCatalogDetail('');setCatalogSource('');setMessage('Catalog item submitted for an administrator review.');setRefresh(value=>value+1)}catch(error){setMessage(error instanceof Error?error.message:'Unable to submit catalog item.')}finally{setBusy(false)}};
  const submitOperator=async(event:React.FormEvent<HTMLFormElement>)=>{event.preventDefault();setBusy(true);setMessage('');try{const response=await fetch(apiBase+'/api/admin/roles',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:operatorEmail,university:platform?operatorUniversity:undefined,role:operatorRole})});const data=await response.json() as {error?:string};if(!response.ok)throw Error(data.error||'Unable to assign operator.');setOperatorEmail('');setMessage('Operator role granted and recorded in the audit log.')}catch(error){setMessage(error instanceof Error?error.message:'Unable to assign operator.')}finally{setBusy(false)}};
- const saveMap=async(event:React.FormEvent<HTMLFormElement>)=>{event.preventDefault();setBusy(true);setMessage('');try{const response=await fetch(apiBase+'/api/admin/universities/map',{method:'PUT',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({university:platform?mapUniversity:undefined,latitude:Number(mapLatitude),longitude:Number(mapLongitude),zoom:Number(mapZoom),institutionVerified:mapVerified,source:mapSource})});const data=await response.json() as {error?:string;status?:string};if(!response.ok)throw Error(data.error||'Unable to save map center.');onMapSaved({name:platform?mapUniversity:currentUniversity,map_center_lat:Number(mapLatitude),map_center_lon:Number(mapLongitude),map_zoom:Number(mapZoom),map_center_status:data.status||'unverified',map_center_source:mapVerified?mapSource:''});setMessage('University map center saved and audited.');setRefresh(value=>value+1)}catch(error){setMessage(error instanceof Error?error.message:'Unable to save map center.')}finally{setBusy(false)}};
- return <section className="panel directory-list"><div className="panel-head"><div><h2>University operations</h2><span className="meta">{platform?'Platform administrator':roles.includes('university_admin')?'University administrator':'Moderator'} · actions are audited</span></div><button className="text-button" onClick={()=>setRefresh(value=>value+1)}>Refresh</button></div>{message&&<div className="notice" role="status">{message}</div>}
- {platform&&<form className="form" onSubmit={event=>void provision(event)}><h3>Provision university</h3><label>University name<input value={name} onChange={event=>setName(event.target.value)} required maxLength={160}/></label><label>URL-safe slug<input value={slug} onChange={event=>setSlug(event.target.value.toLowerCase())} pattern="[a-z0-9]+(-[a-z0-9]+)*" required maxLength={80}/></label><button className="primary" disabled={busy}>Create tenant</button><p className="meta">This creates an empty tenant. Add verified local content and assign trusted operators before inviting students.</p></form>}
- {canReview&&<form className="form" onSubmit={event=>void submitOperator(event)}><h3>Assign a university operator</h3>{platform&&<label>University<select required value={operatorUniversity} onChange={event=>setOperatorUniversity(event.target.value)}><option value="">Select university</option>{universities.map(item=><option key={item} value={item}>{item}</option>)}</select></label>}<label>Verified account email<input type="email" value={operatorEmail} onChange={event=>setOperatorEmail(event.target.value)} required maxLength={254}/></label><label>Role<select value={operatorRole} onChange={event=>setOperatorRole(event.target.value)}><option value="moderator">Moderator</option>{platform&&<option value="university_admin">University administrator</option>}</select></label><button className="primary" disabled={busy||platform&&!operatorUniversity}>Assign role</button><p className="meta">The account must already be approved in this university. Platform administrator access remains a manual trusted bootstrap.</p></form>}
- {canReview&&<form className="form" onSubmit={event=>void saveMap(event)}><h3>Campus map center</h3>{platform&&<label>University<select required value={mapUniversity} onChange={event=>setMapUniversity(event.target.value)}><option value="">Select university</option>{universities.map(item=><option key={item} value={item}>{item}</option>)}</select></label>}<p className="meta">Use the university’s official map or a trusted campus source to locate the center. Current status: {mapConfig[platform?mapUniversity:currentUniversity]?.map_center_status||'unconfigured'}.</p><label>Latitude<input type="number" min="-90" max="90" step="any" required value={mapLatitude} onChange={event=>setMapLatitude(event.target.value)}/></label><label>Longitude<input type="number" min="-180" max="180" step="any" required value={mapLongitude} onChange={event=>setMapLongitude(event.target.value)}/></label><label>Zoom level<input type="number" min="10" max="18" required value={mapZoom} onChange={event=>setMapZoom(event.target.value)}/></label><label><input type="checkbox" checked={mapVerified} onChange={event=>setMapVerified(event.target.checked)}/> I confirmed this center from a university map or trusted institutional source</label>{mapVerified&&<label>Institutional map source URL<input type="url" required value={mapSource} onChange={event=>setMapSource(event.target.value)} placeholder="https://university.edu/campus-map"/></label>}<button className="primary" disabled={busy||platform&&!mapUniversity}>Save map center</button></form>}
- {canReview&&<><h3>Student verification requests</h3>{verification.length?verification.map(item=><article className="community-post" key={item.request_id}><strong>{item.name}</strong><p>{item.email} · {item.university}</p><p>{item.faculty} / {item.department} · Level {item.level}</p><p className="meta">Private phrase check: {item.security_question_passed_at?'passed':'not passed'} · Submitted {new Date(item.submitted_at).toLocaleDateString()}</p><label><input type="checkbox" checked={!!identityConfirmed[item.request_id]} onChange={event=>setIdentityConfirmed(old=>({...old,[item.request_id]:event.target.checked}))}/> I checked this student through the institution’s trusted offline process</label><div className="row-actions"><button className="primary" disabled={busy||!identityConfirmed[item.request_id]||!item.security_question_passed_at} onClick={()=>void review('/api/admin/verification/'+item.request_id,{status:'approved',identityConfirmed:true,note:'Student identity checked through the institution trusted process'})}>Approve account</button><button className="danger" disabled={busy} onClick={()=>{const note=window.prompt('Brief non-sensitive reason for rejection:');if(note?.trim())void review('/api/admin/verification/'+item.request_id,{status:'rejected',note:note.trim()})}}>Reject request</button></div></article>):<p className="empty">No pending student requests.</p>}</>}
- {canModerate&&<><h3>Content reports</h3>{reports.length?reports.map(report=><article className="community-post" key={report.id}><strong>{report.university} · {report.target_type}</strong><p>Reported by {report.reporter} · {new Date(report.created_at).toLocaleDateString()}</p><p>{report.reason}</p><blockquote>{report.target_content||'Reported content is no longer available.'}</blockquote><div className="row-actions"><button disabled={busy} onClick={()=>{const note=window.prompt('Brief moderation note:');if(note?.trim())void review('/api/admin/reports/'+report.id,{status:'resolved',targetStatus:'hidden',note:note.trim()})}}>Resolve and hide</button><button disabled={busy} onClick={()=>{const note=window.prompt('Brief dismissal note:');if(note?.trim())void review('/api/admin/reports/'+report.id,{status:'dismissed',note:note.trim()})}}>Dismiss report</button></div></article>):<p className="empty">No open content reports.</p>}</>}
- {canReview&&<><h3>Institution catalog</h3><form className="form" onSubmit={event=>void submitCatalog(event)}>{platform&&<label>University<select required value={catalogUniversity} onChange={event=>setCatalogUniversity(event.target.value)}><option value="">Select university</option>{universities.map(item=><option key={item} value={item}>{item}</option>)}</select></label>}<label>Content area<select value={catalogArea} onChange={event=>setCatalogArea(event.target.value as Area)}>{(['academic','campus','onboarding','opportunities','announcements'] as Area[]).map(area=><option key={area} value={area}>{names[area]}</option>)}</select></label><label>Title<input value={catalogTitle} onChange={event=>setCatalogTitle(event.target.value)} required maxLength={200}/></label><label>Details<textarea value={catalogDetail} onChange={event=>setCatalogDetail(event.target.value)} maxLength={8000}/></label><label>Source URL<input type="url" value={catalogSource} onChange={event=>setCatalogSource(event.target.value)} placeholder="https://university.edu/..." required/></label><button className="primary" disabled={busy||platform&&!catalogUniversity}>Submit catalog item</button></form><p className="meta">Items remain pending until an administrator publishes them as verified.</p>{catalogItems.length?catalogItems.map(item=><article className="community-post" key={item.id}><strong>{item.university} · {item.title}</strong><p>{item.detail}</p><a href={item.source} target="_blank" rel="noreferrer">Review source ↗</a><div className="row-actions"><button disabled={busy} onClick={()=>void review('/api/admin/catalog/'+item.id,{status:'Published'})}>Verify and publish</button><button disabled={busy} onClick={()=>void review('/api/admin/catalog/'+item.id,{status:'Rejected'})}>Reject</button></div></article>):<p className="empty">No pending catalog items.</p>}</>}
+ return <section className="panel directory-list"><div className="panel-head"><div><h2>University operations</h2><span className="meta">{platform?'Platform administrator':roles.includes('university_admin')?'University administrator':'Moderator'} · actions are audited</span></div><button className="text-button" onClick={()=>setRefresh(value=>value+1)}>Refresh</button></div>{message&&<div className="notice" role="status">{message}</div>}{loadingQueues&&<Skeleton rows={2}/>}{dialog}
+ {platform&&<form className="form" onSubmit={event=>void provision(event)}><h3>Provision university</h3><label>University name<input value={name} onChange={event=>setName(event.target.value)} required maxLength={160}/></label><label>URL-safe slug<input value={slug} onChange={event=>setSlug(event.target.value.toLowerCase())} pattern="[a-z0-9]+(-[a-z0-9]+)*" required maxLength={80}/></label><button className="primary" aria-busy={busy} disabled={busy}>Create tenant</button><p className="meta">This creates an empty tenant. Add verified local content and assign trusted operators before inviting students.</p></form>}
+ {canReview&&<form className="form" onSubmit={event=>void submitOperator(event)}><h3>Assign a university operator</h3>{platform&&<label>University<select required value={operatorUniversity} onChange={event=>setOperatorUniversity(event.target.value)}><option value="">Select university</option>{universities.map(item=><option key={item} value={item}>{item}</option>)}</select></label>}<label>Verified account email<input type="email" value={operatorEmail} onChange={event=>setOperatorEmail(event.target.value)} required maxLength={254}/></label><label>Role<select value={operatorRole} onChange={event=>setOperatorRole(event.target.value)}><option value="moderator">Moderator</option>{platform&&<option value="university_admin">University administrator</option>}</select></label><button className="primary" aria-busy={busy} disabled={busy||platform&&!operatorUniversity}>Assign role</button><p className="meta">The account must already be approved in this university. Platform administrator access is granted once through the secret protected owner claim.</p></form>}
+ {canReview&&<><AdminRecovery apiBase={apiBase}/><AdminPayments apiBase={apiBase}/></>}
+ {canReview&&<><h3>Student verification requests</h3>{verification.length?verification.map(item=><article className="community-post" key={item.request_id}><strong>{item.name}</strong><p>{item.email} · {item.university}</p><p>{item.faculty} / {item.department} · Level {item.level}</p><p className="meta">Private phrase check: {item.security_question_passed_at?'passed':'not passed'} · Submitted {new Date(item.submitted_at).toLocaleDateString()}</p><label><input type="checkbox" checked={!!identityConfirmed[item.request_id]} onChange={event=>setIdentityConfirmed(old=>({...old,[item.request_id]:event.target.checked}))}/> I checked this student through the institution’s trusted offline process</label><div className="row-actions"><button className="primary" aria-busy={busy} disabled={busy||!identityConfirmed[item.request_id]||!item.security_question_passed_at} onClick={()=>void review('/api/admin/verification/'+item.request_id,{status:'approved',identityConfirmed:true,note:'Student identity checked through the institution trusted process'})}>Approve account</button><button className="danger" disabled={busy} onClick={()=>{void ask('Brief non-sensitive reason for rejection:').then(note=>{if(note)void review('/api/admin/verification/'+item.request_id,{status:'rejected',note})})}}>Reject request</button></div></article>):<p className="empty">No pending student requests.</p>}</>}
+ {canModerate&&<><h3>Content reports</h3>{reports.length?reports.map(report=><article className="community-post" key={report.id}><strong>{report.university} · {report.target_type}</strong><p>Reported by {report.reporter} · {new Date(report.created_at).toLocaleDateString()}</p><p>{report.reason}</p><blockquote>{report.target_content||'Reported content is no longer available.'}</blockquote><div className="row-actions"><button disabled={busy} onClick={()=>{void ask('Brief moderation note:').then(note=>{if(note)void review('/api/admin/reports/'+report.id,{status:'resolved',targetStatus:'hidden',note})})}}>Resolve and hide</button><button disabled={busy} onClick={()=>{void ask('Brief dismissal note:').then(note=>{if(note)void review('/api/admin/reports/'+report.id,{status:'dismissed',note})})}}>Dismiss report</button></div></article>):<p className="empty">No open content reports.</p>}</>}
+ {canReview&&<><h3>Institution catalog</h3><form className="form" onSubmit={event=>void submitCatalog(event)}>{platform&&<label>University<select required value={catalogUniversity} onChange={event=>setCatalogUniversity(event.target.value)}><option value="">Select university</option>{universities.map(item=><option key={item} value={item}>{item}</option>)}</select></label>}<label>Content area<select value={catalogArea} onChange={event=>setCatalogArea(event.target.value as Area)}>{(['academic','campus','onboarding','opportunities','announcements'] as Area[]).map(area=><option key={area} value={area}>{names[area]}</option>)}</select></label><label>Title<input value={catalogTitle} onChange={event=>setCatalogTitle(event.target.value)} required maxLength={200}/></label><label>Details<textarea value={catalogDetail} onChange={event=>setCatalogDetail(event.target.value)} maxLength={8000}/></label><label>Source URL<input type="url" value={catalogSource} onChange={event=>setCatalogSource(event.target.value)} placeholder="https://university.edu/..." required/></label><button className="primary" aria-busy={busy} disabled={busy||platform&&!catalogUniversity}>Submit catalog item</button></form><p className="meta">Items remain pending until an administrator publishes them as verified.</p>{catalogItems.length?catalogItems.map(item=><article className="community-post" key={item.id}><strong>{item.university} · {item.title}</strong><p>{item.detail}</p><a href={item.source} target="_blank" rel="noreferrer">Review source ↗</a><div className="row-actions"><button disabled={busy} onClick={()=>void review('/api/admin/catalog/'+item.id,{status:'Published'})}>Verify and publish</button><button disabled={busy} onClick={()=>void review('/api/admin/catalog/'+item.id,{status:'Rejected'})}>Reject</button></div></article>):<p className="empty">No pending catalog items.</p>}</>}
  </section>;
 }
 function ProfileForm({profile,lockedUniversity,universities,onSave}:{profile:Workspace['profile'];lockedUniversity:boolean;universities:string[];onSave:(p:Workspace['profile'])=>void}) {
@@ -356,26 +352,29 @@ function ProfileForm({profile,lockedUniversity,universities,onSave}:{profile:Wor
  return <form className="panel form" onSubmit={e=>{e.preventDefault();onSave(draft)}}>{(['name','university','faculty','department','level'] as const).map(k=><label key={k}>{k[0].toUpperCase()+k.slice(1)}{k==='university'?<select required disabled={lockedUniversity||universities.length===0} value={draft.university} onChange={e=>setDraft({...draft,university:e.target.value})}>{!universities.includes(draft.university)&&<option value={draft.university}>{draft.university}</option>}{universities.map(name=><option key={name} value={name}>{name}</option>)}</select>:<input required={k==='name'} value={draft[k]} onChange={e=>setDraft({...draft,[k]:e.target.value})}/>}</label>)}<button className="primary">Save profile</button><p className="meta">Planner entries stay in this browser while signed out.</p></form>
 }
 function EntryEditor({entry,onSave,onClose,onRemove,existing}:{entry:Entry;onSave:(e:Entry)=>void;onClose:()=>void;onRemove:(id:string)=>void;existing:boolean}) {
- const [draft,setDraft]=useState(entry);
- useEffect(()=>{const fn=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',fn);return()=>window.removeEventListener('keydown',fn)},[onClose]);
- return <div className="overlay" onMouseDown={onClose}><div role="dialog" aria-modal="true" aria-label="Edit entry" className="modal" onMouseDown={e=>e.stopPropagation()}><div className="panel-head"><h2>{existing?'Edit':'Add'} {names[entry.area]}</h2><button className="text-button" onClick={onClose}>Close</button></div>
+ const [draft,setDraft]=useState(entry),[problem,setProblem]=useState('');
+ const dialogRef=useDialogFocus(onClose);
+ return <div className="overlay" onMouseDown={onClose}><div ref={dialogRef} role="dialog" aria-modal="true" aria-label={(existing?'Edit ':'Add ')+names[entry.area]} className="modal" onMouseDown={e=>e.stopPropagation()}><div className="panel-head"><h2>{existing?'Edit':'Add'} {names[entry.area]}</h2><button className="text-button" onClick={onClose}>Close</button></div>
  <form className="form" onSubmit={e=>{
   e.preventDefault();
-  const fields=new FormData(e.currentTarget);
-  onSave({...draft,date:String(fields.get('date')||''),time:String(fields.get('time')||''),
-   amount:entry.area==='finance'?Number(fields.get('amount')):draft.amount});
+  const fields=new FormData(e.currentTarget),amount=entry.area==='finance'?Number(fields.get('amount')):draft.amount,title=draft.title.trim();
+  if(!title){setProblem('Enter a title.');return}
+  if(!Number.isFinite(amount)||amount<0||amount>1e12){setProblem('Enter a valid amount.');return}
+  setProblem('');
+  onSave({...draft,title,date:String(fields.get('date')||''),time:String(fields.get('time')||''),amount:Math.round(amount*100)/100});
  }}>
- <label>Title<input autoFocus required value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
+ <label>Title<input required maxLength={200} value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
  <label>Category<select value={draft.category} onChange={e=>setDraft({...draft,category:e.target.value})}>{blankCategory[entry.area].filter(c=>c!=='Reply'||!!draft.parentId).map(c=><option key={c}>{c}</option>)}</select></label>
- <label>Details<textarea value={draft.detail} onChange={e=>setDraft({...draft,detail:e.target.value})}/></label>
+ <label>Details<textarea maxLength={8000} value={draft.detail} onChange={e=>setDraft({...draft,detail:e.target.value})}/></label>
  {['academic','community','finance'].includes(entry.area)&&<label>{entry.area==='academic'?'Course code':entry.area==='community'?'Study group':'Spending category'}<input value={draft.group||''} onChange={e=>setDraft({...draft,group:e.target.value})}/></label>}
  <label>Date<input name="date" type="date" defaultValue={draft.date}/></label>
  {entry.area==='academic'&&<label>Time<input name="time" type="time" defaultValue={draft.time||''}/></label>}
  {entry.area==='opportunities'&&<label>Application progress<select value={draft.progress||'Saved'} onChange={e=>setDraft({...draft,progress:e.target.value})}>{['Saved','Preparing','Applied','Outcome received'].map(s=><option key={s}>{s}</option>)}</select></label>}
  {entry.area==='finance'&&<label>Amount (NGN)<input name="amount" type="number" min="0" step="0.01" required defaultValue={draft.amount}/></label>}
- <label>Source URL (optional)<input type="url" pattern="https?://.+" value={draft.source} onChange={e=>setDraft({...draft,source:e.target.value})}/></label>
+ <label>Source URL (optional)<input type="url" pattern="https?://.+" maxLength={2000} value={draft.source} onChange={e=>setDraft({...draft,source:e.target.value})}/></label>
  <label>Status<select value={draft.status} onChange={e=>setDraft({...draft,status:e.target.value})}>{['Open','Completed','Dismissed','Archived'].map(s=><option key={s}>{s}</option>)}</select></label>
- <div className="form-actions"><button className="primary">Save entry</button>{existing&&<button type="button" className="danger" onClick={()=>{if(window.confirm('Remove this entry?'))onRemove(entry.id)}}>Remove</button>}</div>
+ {problem&&<div className="notice" role="alert">{problem}</div>}
+ <div className="form-actions"><button className="primary">Save entry</button>{existing&&<button type="button" className="danger" onClick={()=>onRemove(entry.id)}>Remove</button>}</div>
  </form></div></div>
 }
 createRoot(document.getElementById('root')!).render(<App/>);

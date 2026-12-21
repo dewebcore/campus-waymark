@@ -61,3 +61,5 @@ export function actionItems(entries: Entry[], today = localDate()) {
 export function makeEntry(area: Area, values: Partial<Entry>): Entry {
   return { id: crypto.randomUUID(), area, title: '', detail: '', date: '', category: '', status: 'Open', amount: 0, source: '', ...values };
 }
+
+export type AccountUser = {id:string;email:string;name:string;faculty:string;department:string;level:string;university:string;roles?:string[];workspaceRev?:number};

@@ -1,14 +1,53 @@
 import { useEffect, useRef, useState } from 'react';
-type TurnstileWidget = {render:(element:HTMLElement,options:{sitekey:string;action:string;callback:(token:string)=>void;'expired-callback':()=>void;'error-callback':()=>void})=>string;remove:(id:string)=>void};
+type TurnstileWidget = {render:(element:HTMLElement,options:Record<string,unknown>)=>string;remove:(id:string)=>void;reset:(id:string)=>void};
 declare global { interface Window { turnstile?:TurnstileWidget } }
-export function TurnstileChallenge({apiBase,action,onToken}:{apiBase:string;action:'login'|'register'|'manual-check'|'password-change'|'recover'|'owner-claim';onToken:(token:string)=>void}) {
- const host=useRef<HTMLDivElement>(null),[siteKey,setSiteKey]=useState(''),[error,setError]=useState('');
- useEffect(()=>{let alive=true;fetch(apiBase+'/api/config').then(r=>r.json()).then(data=>{if(alive)setSiteKey(String((data as {turnstileSiteKey?:string}).turnstileSiteKey||''))}).catch(()=>{if(alive)setError('Security check configuration could not load.')});return()=>{alive=false}},[apiBase]);
- useEffect(()=>{
-  if(!siteKey||!host.current)return;let widgetId:string|undefined,script=document.querySelector<HTMLScriptElement>('script[data-waymark-turnstile]'),created=false;
-  const render=()=>{if(window.turnstile&&host.current){widgetId=window.turnstile.render(host.current,{sitekey:siteKey,action,callback:onToken,'expired-callback':()=>onToken(''),'error-callback':()=>{onToken('');setError('Security check failed to load. Refresh and try again.')}})}};
-  if(window.turnstile)render();else if(script){script.addEventListener('load',render)}else{script=document.createElement('script');script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';script.async=true;script.defer=true;script.dataset.waymarkTurnstile='true';script.addEventListener('load',render);script.addEventListener('error',()=>setError('Cloudflare security check could not load.'));document.head.appendChild(script);created=true}
-  return()=>{if(script)script.removeEventListener('load',render);if(widgetId&&window.turnstile)window.turnstile.remove(widgetId);if(created&&script&&!window.turnstile)script.remove()};
- },[siteKey,action,onToken]);
- return <div className="turnstile-box"><div ref={host}/>{!siteKey&&!error&&<span className="meta">Loading Cloudflare security check…</span>}{error&&<span className="meta" role="status">{error}</span>}</div>;
+export type TurnstileAction='login'|'register'|'manual-check'|'password-change'|'recover'|'owner-claim';
+const scriptUrl='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+
+function loadScript():Promise<void> {
+  if(window.turnstile)return Promise.resolve();
+  return new Promise((resolve,reject)=>{
+    let script=document.querySelector<HTMLScriptElement>('script[data-waymark-turnstile]');
+    // A script that already failed can never recover; replace it so Retry really retries.
+    if(script?.dataset.failed){script.remove();script=null}
+    if(!script){script=document.createElement('script');script.src=scriptUrl;script.async=true;script.defer=true;script.dataset.waymarkTurnstile='true';script.addEventListener('error',()=>{script!.dataset.failed='1'});document.head.appendChild(script)}
+    const timer=window.setTimeout(()=>{script!.dataset.failed='1';reject(Error('timeout'))},12000);
+    script.addEventListener('load',()=>{window.clearTimeout(timer);window.turnstile?resolve():reject(Error('missing'))});
+    script.addEventListener('error',()=>{window.clearTimeout(timer);reject(Error('load'))});
+  });
+}
+
+export function TurnstileChallenge({apiBase,action,onToken}:{apiBase:string;action:TurnstileAction;onToken:(token:string)=>void}) {
+  const host=useRef<HTMLDivElement>(null),callback=useRef(onToken);callback.current=onToken;
+  const [siteKey,setSiteKey]=useState(''),[error,setError]=useState(''),[attempt,setAttempt]=useState(0),[note,setNote]=useState('');
+  useEffect(()=>{
+    let alive=true;setError('');
+    fetch(apiBase+'/api/config').then(r=>{if(!r.ok)throw Error();return r.json()}).then(data=>{
+      const key=String((data as {turnstileSiteKey?:string}).turnstileSiteKey||'');
+      if(!alive)return;
+      if(key)setSiteKey(key);else setError('The security check is not configured for this site.');
+    }).catch(()=>{if(alive)setError('The security check settings could not be loaded.')});
+    return()=>{alive=false};
+  },[apiBase,attempt]);
+  useEffect(()=>{
+    if(!siteKey||!host.current)return;
+    let widgetId:string|undefined,alive=true;
+    loadScript().then(()=>{
+      if(!alive||!host.current||!window.turnstile)return;
+      widgetId=window.turnstile.render(host.current,{
+        sitekey:siteKey,action,
+        callback:(token:string)=>{setNote('');callback.current(token)},
+        // Tokens expire after about five minutes and work once: clear ours and get a fresh one.
+        'expired-callback':()=>{callback.current('');setNote('The security check expired and was refreshed.');if(widgetId)window.turnstile?.reset(widgetId)},
+        'timeout-callback':()=>{callback.current('');if(widgetId)window.turnstile?.reset(widgetId)},
+        'error-callback':()=>{callback.current('');setError('The security check failed.')}
+      });
+    }).catch(()=>{if(alive)setError('The security check could not load. Check your connection or any content blocker.')});
+    return()=>{alive=false;callback.current('');if(widgetId&&window.turnstile)window.turnstile.remove(widgetId)};
+  },[siteKey,action,attempt]);
+  const retry=()=>{setError('');setSiteKey('');setAttempt(n=>n+1)};
+  return <div className="turnstile-box"><div ref={host}/>
+    {!siteKey&&!error&&<span className="meta" role="status">Loading security check…</span>}
+    {note&&!error&&<span className="meta" role="status">{note}</span>}
+    {error&&<span className="meta" role="alert">{error} <button type="button" className="text-button" onClick={retry}>Try again</button></span>}</div>;
 }
