@@ -52,8 +52,9 @@ test('status reports database readiness and assets are delegated', async () => {
   assert.deepEqual(await (await worker.fetch(new Request('https://example.test/api/status'),env as never)).json(),{service:'Campus Waymark',database:true});
   assert.equal(await (await worker.fetch(new Request('https://example.test/'),env as never)).text(),'shell');
   const preview=await worker.fetch(new Request('https://example.test/'),{DB:env.DB} as never);
-  assert.equal(preview.status,503);
-  assert.deepEqual(await preview.json(),{error:'Static assets are unavailable in this Worker preview.'});
+  assert.equal(preview.status,200);
+  assert.match(preview.headers.get('content-type')||'',/text\/html/);
+  assert.match(await preview.text(),/https:\/\/campus-waymark-server\.dewebcore\.workers\.dev/);
 });
 test('catalog migration supports real SQLite reads', async () => {
   const database = new DatabaseSync(':memory:');

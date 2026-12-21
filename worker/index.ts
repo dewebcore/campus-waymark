@@ -23,6 +23,10 @@ function json(data:unknown,status=200,headers?:HeadersInit) {
   result.set('X-Content-Type-Options','nosniff');
   return new Response(JSON.stringify(data),{status,headers:result});
 }
+function previewPage() {
+  const destination='https://campus-waymark-server.dewebcore.workers.dev/';
+  return new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open Campus Waymark</title><body style="font:16px system-ui,sans-serif;max-width:42rem;margin:12vh auto;padding:2rem;color:#20372e"><h1>Open the live Campus Waymark app</h1><p>Cloudflare’s dashboard preview does not include the static asset binding. The deployed app is available at the live Worker URL.</p><p><a href="'+destination+'" target="_top" rel="noopener">Open Campus Waymark</a></p></body></html>',{status:200,headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+}
 function text(value:unknown,max:number,required=false) {
   if(typeof value!=='string')return required?null:'';
   const normalized=value.trim();
@@ -255,7 +259,7 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
 export default {
   async fetch(request:Request,env:Env):Promise<Response> {
     const url=new URL(request.url);
-    if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):json({error:'Static assets are unavailable in this Worker preview.'},503);
+    if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):previewPage();
     try{return await routeApi(request,env,url)}catch{return json({error:'The request could not be completed.'},500)}
   }
 };
