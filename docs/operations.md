@@ -37,3 +37,9 @@ Turnstile and email delivery are not configured. The PWA caches app assets only,
 After deployment, verify the expected production URL, load the app shell, check `/api/status`, read the public catalog, register and sign in with a test account, sync and reload a harmless workspace record, then sign out. Test community isolation with accounts from different university tenants if more universities are enabled. Remove any test accounts and content afterward.
 
 The reference URL `https://campus-waymark.pages.dev` is not proof of an active deployment. Confirm it directly after deployment and record the actual Worker URL and custom-domain state. Do not claim a production launch until remote migrations, deployment and smoke checks all succeed.
+
+## Current deployment record
+
+The existing D1 catalog schema matched migrations 0001 and 0002, but its Wrangler migration history was empty. Those two existing migrations were recorded in the history table without altering catalog data. Migrations 0003 and 0004 were then applied to the existing database. The Worker and frontend were deployed to `https://campus-waymark-server.dewebcore.workers.dev`. Post-deployment checks confirmed the app shell returns 200, `/api/status` reports the database ready, the catalog endpoint responds, unauthenticated account/community requests return 401, and malformed registration returns 400. No test account was created in production.
+
+The deployed Worker retains the existing database binding and public Turnstile site key. Turnstile is not yet wired into registration or login because server-side Siteverify has not been configured. The deployment is reachable, but account email verification/recovery, full administration and live payment integrations remain release work.
