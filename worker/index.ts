@@ -1,41 +1,24 @@
 import type { CatalogRecord } from '../src/catalog';
+import { audit, base64url, checkPassword, hasRole, json, makePassword, now, rateAllowed, readBody, sha256, text, verifyTurnstile, type Env, type UserRow } from './shared.ts';
 import { claimOwner } from './bootstrap.ts';
 import { emailConfigured, recoveryAccountRoute, recoveryPublicRoute, type Defer } from './recovery.ts';
 import { paymentRoute, paystackWebhook } from './payments.ts';
 
 type Area = 'academic' | 'finance' | 'campus' | 'onboarding' | 'community' | 'opportunities' | 'announcements' | 'actions';
 type Entry = { id:string; area:Area; title:string; detail:string; date:string; category:string; status:string; amount:number; source:string; [key:string]:unknown };
-type D1Result<T> = { results:T[]; success:boolean; meta:{changes:number} };
-interface Statement {
-  bind(...values:unknown[]):Statement;
-  all<T>():Promise<D1Result<T>>;
-  first<T>():Promise<T|null>;
-  run():Promise<D1Result<never>>;
-}
-interface Database { prepare(sql:string):Statement; batch<T=unknown>(statements:Statement[]):Promise<D1Result<T>[]> }
-interface Assets { fetch(request:Request):Promise<Response> }
-interface Env { DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string; PAYSTACK_MODE?:string; PAYSTACK_SECRET_KEY?:string; PAYSTACK_WEBHOOK_SECRET?:string; PAYMENT_ITEMS?:string; EMAIL_RELAY_URL?:string; EMAIL_RELAY_TOKEN?:string; OWNER_BOOTSTRAP_SECRET?:string; OWNER_BOOTSTRAP_ALLOW_PENDING?:string }
-type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string;roles?:string[]};
 const areas = new Set<Area>(['academic','finance','campus','onboarding','community','opportunities','announcements','actions']);
 const manualQuestion='What private phrase did you choose for manual student verification?';
 const frontendOrigins=new Set(['https://dewebcore.github.io','https://campus-waymark.pages.dev','http://localhost:5173','http://127.0.0.1:5173','http://localhost:8787','http://127.0.0.1:8787']);
 const sessionDays = 7;
 
-function json(data:unknown,status=200,headers?:HeadersInit) {
-  const result=new Headers(headers);
-  result.set('Content-Type','application/json; charset=utf-8');
-  result.set('Cache-Control','no-store');
-  result.set('X-Content-Type-Options','nosniff');
-  return new Response(JSON.stringify(data),{status,headers:result});
+function likePattern(value:string|null) {
+  let term=(value||'').trim();
+  while(new TextEncoder().encode(term).length>48)term=term.slice(0,-1);
+  return '%'+term+'%';
 }
 function previewPage() {
   const destination='https://campus-waymark.pages.dev/';
   return new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open Campus Waymark</title><body style="font:16px system-ui,sans-serif;max-width:42rem;margin:12vh auto;padding:2rem;color:#20372e"><h1>Open the live Campus Waymark app</h1><p>Cloudflare’s dashboard preview does not include the static asset binding. Open the Campus Waymark site directly.</p><p><a href="'+destination+'" target="_top" rel="noopener">Open Campus Waymark</a></p></body></html>',{status:200,headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
-}
-function text(value:unknown,max:number,required=false) {
-  if(typeof value!=='string')return required?null:'';
-  const normalized=value.trim();
-  return normalized.length<=max&&(!required||normalized.length>0)?normalized:null;
 }
 function cookieValue(request:Request,name:string) {
   const cookies=request.headers.get('Cookie')||'';
@@ -45,51 +28,22 @@ function cookieValue(request:Request,name:string) {
   }
   return '';
 }
-function base64url(bytes:Uint8Array) {
-  let binary='';for(const value of bytes)binary+=String.fromCharCode(value);
-  return btoa(binary).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
-}
-async function sha256(value:string) {
-  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));
-  return base64url(new Uint8Array(bytes));
-}
-async function passwordHash(password:string,salt:string) {
-  const padded=salt.replaceAll('-','+').replaceAll('_','/');
-  const raw=atob(padded+'='.repeat((4-padded.length%4)%4));
-  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveBits']);
-  const bits=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:Uint8Array.from(raw,c=>c.charCodeAt(0)),iterations:100000},key,256);
-  return base64url(new Uint8Array(bits));
-}
-async function makePassword(password:string) {
-  const salt=base64url(crypto.getRandomValues(new Uint8Array(16)));
-  return 'pbkdf2-sha256$100000$'+salt+'$'+await passwordHash(password,salt);
-}
-async function checkPassword(password:string,stored:string) {
-  const [algorithm,rounds,salt,expected]=stored.split('$');
-  if(algorithm!=='pbkdf2-sha256'||rounds!=='100000'||!salt||!expected)return false;
-  const actual=await passwordHash(password,salt);
-  const a=new TextEncoder().encode(actual),b=new TextEncoder().encode(expected);
-  if(a.length!==b.length)return false;
-  let difference=0;for(let i=0;i<a.length;i++)difference|=a[i]^b[i];
-  return difference===0;
-}
 function cookie(token:string,maxAge:number) {
   return 'waymark_session='+token+'; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age='+maxAge;
 }
 function safeUser(row:UserRow) {
   let workspace:{entries:Entry[];readNoticeIds:string[]}={entries:[],readNoticeIds:[]};
   try {const parsed=JSON.parse(row.workspace_data);if(Array.isArray(parsed.entries))workspace={entries:parsed.entries,readNoticeIds:Array.isArray(parsed.readNoticeIds)?parsed.readNoticeIds:[]};} catch {}
-  return {id:row.id,email:row.email,name:row.name,faculty:row.faculty,department:row.department,level:row.level,university:row.university,roles:row.roles||[],entries:workspace.entries,readNoticeIds:workspace.readNoticeIds};
+  return {id:row.id,email:row.email,name:row.name,faculty:row.faculty,department:row.department,level:row.level,university:row.university,roles:row.roles||[],workspaceRev:row.workspace_rev||0,entries:workspace.entries,readNoticeIds:workspace.readNoticeIds};
 }
 async function rolesFor(env:Env,userId:string,universityId:string) {
   const rows=await env.DB.prepare("SELECT role FROM user_roles WHERE user_id=? AND (university_id=? OR (role='platform_admin' AND university_id IS NULL))").bind(userId,universityId).all<{role:string}>();
   return rows.results.map(row=>row.role);
 }
-function hasRole(user:UserRow,roles:string[]) {return (user.roles||[]).some(role=>roles.includes(role))}
 async function currentUser(request:Request,env:Env) {
   const token=cookieValue(request,'waymark_session');
   if(!token||token.length>128)return null;
-  const user=await env.DB.prepare("SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM sessions s JOIN users u ON u.id=s.user_id JOIN universities v ON v.id=u.university_id WHERE s.token_hash=? AND s.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND u.status='active' AND u.verification_status='verified'")
+  const user=await env.DB.prepare("SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data,u.workspace_rev FROM sessions s JOIN users u ON u.id=s.user_id JOIN universities v ON v.id=u.university_id WHERE s.token_hash=? AND s.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND u.status='active' AND u.verification_status='verified'")
     .bind(await sha256(token)).first<UserRow>();
   return user?{...user,roles:await rolesFor(env,user.id,user.university_id)}:null;
 }
@@ -110,43 +64,6 @@ function addCors(request:Request,url:URL,response:Response) {
   headers.append('Vary','Origin');
   return new Response(response.body,{status:response.status,statusText:response.statusText,headers});
 }
-async function readBody(request:Request) {
-  const length=Number(request.headers.get('Content-Length')||0);
-  if(length>160000)throw new Error('payload-too-large');
-  if(!request.body)throw new Error('invalid-body');
-  const reader=request.body.getReader(),chunks:Uint8Array[]=[];let total=0;
-  try {
-    while(true) {
-      const {done,value}=await reader.read();if(done)break;
-      total+=value.byteLength;
-      if(total>160000){await reader.cancel();throw new Error('payload-too-large')}
-      chunks.push(value);
-    }
-  } finally {reader.releaseLock()}
-  const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength}
-  let data:unknown;try{data=JSON.parse(new TextDecoder().decode(bytes))}catch{throw new Error('invalid-body')}
-  if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('invalid-body');
-  return data as Record<string,unknown>;
-}
-async function rateAllowed(request:Request,env:Env,scope:string,subject:string,max:number) {
-  const ip=request.headers.get('CF-Connecting-IP')||'unknown';
-  const key=await sha256(scope+'|'+ip+'|'+subject.toLowerCase());
-  await env.DB.prepare("INSERT INTO auth_attempts(attempt_key,attempts,window_started_at) VALUES(?,1,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(attempt_key) DO UPDATE SET attempts=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN 1 ELSE auth_attempts.attempts+1 END,window_started_at=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE auth_attempts.window_started_at END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
-    .bind(key).run();
-  const row=await env.DB.prepare('SELECT attempts FROM auth_attempts WHERE attempt_key=?').bind(key).first<{attempts:number}>();
-  return (row?.attempts||0)<=max;
-}
-async function verifyTurnstile(request:Request,env:Env,token:string,action:string) {
-  if(!env.TURNSTILE_SECRET_KEY||!token)return {ok:false,unavailable:!env.TURNSTILE_SECRET_KEY};
-  try {
-    const response=await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret:env.TURNSTILE_SECRET_KEY,response:token,remoteip:request.headers.get('CF-Connecting-IP')||undefined,idempotency_key:crypto.randomUUID()})});
-    if(!response.ok)return {ok:false,unavailable:true};
-    const result=await response.json() as {success?:boolean;action?:string;hostname?:string};
-    const origin=request.headers.get('Origin');
-    const expectedHost=origin?new URL(origin).hostname:new URL(request.url).hostname;
-    return {ok:result.success===true&&result.action===action&&result.hostname===expectedHost,unavailable:false};
-  }catch{return {ok:false,unavailable:true}}
-}
 function validEntry(value:unknown):value is Entry {
   if(!value||typeof value!=='object'||Array.isArray(value))return false;
   const item=value as Record<string,unknown>;
@@ -158,6 +75,7 @@ function validEntry(value:unknown):value is Entry {
     typeof item.source==='string'&&item.source.length<=2000;
 }
 async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Response> {
+  // Server-to-server: authenticated by signature, not by Origin or cookies.
   if(url.pathname==='/api/payments/webhook/paystack'&&request.method==='POST')return paystackWebhook(request,env);
   if(url.pathname==='/api/status'&&request.method==='GET') {
     const result=await env.DB.prepare('SELECT 1 AS ready').all<{ready:number}>();
@@ -165,7 +83,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   }
   if(url.pathname==='/api/config'&&request.method==='GET')return json({turnstileSiteKey:env.TURNSTILE_SITE_KEY||'',emailRecovery:emailConfigured(env)});
   if(url.pathname==='/api/universities'&&request.method==='GET') {
-    const result=await env.DB.prepare('SELECT id,name,slug,map_center_lat,map_center_lon,map_zoom,map_center_status,map_center_source FROM universities ORDER BY name COLLATE NOCASE LIMIT 200').all<Record<string,unknown>>();
+    const result=await env.DB.prepare('SELECT id,name,slug FROM universities ORDER BY name COLLATE NOCASE LIMIT 200').all<{id:string;name:string;slug:string}>();
     return json({items:result.results});
   }
   if(url.pathname==='/api/auth/verification/check'&&request.method==='POST') {
@@ -186,7 +104,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   if(url.pathname==='/api/catalog'&&request.method==='GET') {
     const university=url.searchParams.get('university')||'Obafemi Awolowo University';
     const area=url.searchParams.get('area')||'';
-    const search='%'+(url.searchParams.get('q')||'').trim()+'%';
+    const search=likePattern(url.searchParams.get('q'));
     const limit=Math.min(100,Math.max(1,Math.floor(Number(url.searchParams.get('limit'))||50)));
     const offset=Math.max(0,Math.floor(Number(url.searchParams.get('offset'))||0));
     const result=await env.DB.prepare("SELECT * FROM catalog WHERE university=? AND status='Published' AND (?='' OR area=?) AND (title LIKE ? OR detail LIKE ? OR course LIKE ?) ORDER BY updated_at DESC,id ASC LIMIT ? OFFSET ?")
@@ -194,9 +112,11 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     return json({items:result.results.slice(0,limit),nextOffset:result.results.length>limit?offset+limit:null});
   }
   if(!validOrigin(request,url))return json({error:'Cross-site request rejected'},403);
+  // Sensitive writes must prove a browser origin.
   if(request.method!=='GET'&&/^\/api\/(auth\/recovery|auth\/email|bootstrap|payments|admin)(\/|$)/.test(url.pathname)&&!request.headers.get('Origin'))return json({error:'Cross-site request rejected'},403);
   if(url.pathname==='/api/bootstrap/claim'&&request.method==='POST')return claimOwner(request,env);
-  const publicRecovery=await recoveryPublicRoute(request,env,url,defer);if(publicRecovery)return publicRecovery;
+  const publicRecovery=await recoveryPublicRoute(request,env,url,defer);
+  if(publicRecovery)return publicRecovery;
   if(url.pathname==='/api/auth/register'&&request.method==='POST') {
     let body:Record<string,unknown>;
     try{body=await readBody(request)}catch(e){return json({error:e instanceof Error&&e.message==='payload-too-large'?'Request too large':'Invalid request body'},400)}
@@ -215,9 +135,10 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     const universityRow=await env.DB.prepare('SELECT id FROM universities WHERE name=?').bind(university).first<{id:string}>();
     if(!universityRow)return json({error:'This university is not available yet.'},400);
     const userId=crypto.randomUUID();
+    const passwordStored=await makePassword(password),answerStored=await makePassword(securityAnswer.toLocaleLowerCase('en-US'));
     try{
       await env.DB.prepare("INSERT INTO users(id,email,password_hash,name,faculty,department,level,university_id,verification_status,security_question,security_answer_hash,verified_at,verified_by) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,'','')")
-        .bind(userId,email,await makePassword(password),name,faculty,department,level,universityRow.id,securityQuestion,await makePassword(securityAnswer.toLocaleLowerCase('en-US'))).run();
+        .bind(userId,email,passwordStored,name,faculty,department,level,universityRow.id,securityQuestion,answerStored).run();
       await env.DB.prepare("INSERT INTO manual_verification_requests(id,user_id,university_id,reason) VALUES(?,?,?,'New student account')")
         .bind(crypto.randomUUID(),userId,universityRow.id).run();
       return json({verification:{status:'pending',message:'Your account is waiting for manual student verification. You can sign in after a Cloudflare administrator approves it.'}},202);
@@ -231,13 +152,15 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     if(!await rateAllowed(request,env,'login',email,8))return json({error:'Too many sign-in attempts. Try again in 15 minutes.'},429);
     const challenge=await verifyTurnstile(request,env,turnstileToken,'login');
     if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
-    const row=await env.DB.prepare("SELECT u.id,u.email,u.password_hash,u.name,u.faculty,u.department,u.level,u.university_id,u.verification_status,v.name AS university,u.workspace_data FROM users u JOIN universities v ON v.id=u.university_id WHERE u.email=? AND u.status='active'")
+    const row=await env.DB.prepare("SELECT u.id,u.email,u.password_hash,u.name,u.faculty,u.department,u.level,u.university_id,u.verification_status,v.name AS university,u.workspace_data,u.workspace_rev FROM users u JOIN universities v ON v.id=u.university_id WHERE u.email=? AND u.status='active'")
       .bind(email).first<UserRow&{password_hash:string;verification_status:string}>();
     if(!row||!await checkPassword(password,row.password_hash))return json({error:'Email or password is incorrect.'},401);
     if(row.verification_status!=='verified')return json({error:row.verification_status==='rejected'?'This account was not approved. Contact the Campus Waymark administrator.':'Your account is waiting for manual student verification.'},403);
     const token=base64url(crypto.getRandomValues(new Uint8Array(32)));
-    await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days'))")
-      .bind(crypto.randomUUID(),row.id,await sha256(token)).run();
+    await env.DB.prepare("DELETE FROM sessions WHERE user_id=? AND expires_at<strftime('%Y-%m-%dT%H:%M:%fZ','now')").bind(row.id).run();
+    const session=await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) SELECT ?,id,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days') FROM users WHERE id=? AND password_hash=?")
+      .bind(crypto.randomUUID(),await sha256(token),row.id,row.password_hash).run();
+    if(!session.meta.changes)return json({error:'Email or password is incorrect.'},401);
     row.roles=await rolesFor(env,row.id,row.university_id);
     return json({user:safeUser(row)},200,{'Set-Cookie':cookie(token,sessionDays*86400)});
   }
@@ -248,8 +171,9 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   }
   const user=await currentUser(request,env);
   if(!user)return json({error:'Sign in required.'},401);
-  const extra=await recoveryAccountRoute(request,env,url,user)||await paymentRoute(request,env,url,user);if(extra)return extra;
   if(url.pathname==='/api/me'&&request.method==='GET')return json({user:safeUser(user)});
+  const extra=await recoveryAccountRoute(request,env,url,user)||await paymentRoute(request,env,url,user);
+  if(extra)return extra;
   if(url.pathname==='/api/admin/verification'&&request.method==='GET') {
     if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
     const platform=hasRole(user,['platform_admin']);
@@ -311,18 +235,6 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,NULL,?,?,?,?,?)').bind(crypto.randomUUID(),user.id,'university_provisioned','university',id,JSON.stringify({name,slug})).run();
     return json({id,name,slug},201);
   }
-  if(url.pathname==='/api/admin/universities/map'&&request.method==='PUT') {
-    if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
-    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
-    const platform=hasRole(user,['platform_admin']),university=platform?text(body.university,160,true):user.university;
-    const latitude=typeof body.latitude==='number'?body.latitude:Number.NaN,longitude=typeof body.longitude==='number'?body.longitude:Number.NaN,zoom=typeof body.zoom==='number'?body.zoom:15,verified=body.institutionVerified===true,source=text(body.source,2000);
-    if(!university||!Number.isFinite(latitude)||latitude < -90||latitude>90||!Number.isFinite(longitude)||longitude < -180||longitude>180||!Number.isInteger(zoom)||zoom<10||zoom>18||source===null||(verified&&!/^https:\/\//i.test(source)))return json({error:'Enter a valid campus center, zoom 10–18, and an HTTPS institutional map source when confirming it.'},400);
-    const tenant=await env.DB.prepare('SELECT id FROM universities WHERE name=?').bind(university).first<{id:string}>();if(!tenant)return json({error:'University tenant not found.'},404);
-    const status=verified?'institution-verified':'unverified';
-    await env.DB.prepare('UPDATE universities SET map_center_lat=?,map_center_lon=?,map_zoom=?,map_center_status=?,map_center_source=? WHERE id=?').bind(latitude,longitude,zoom,status,verified?source:'',tenant.id).run();
-    await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),tenant.id,user.id,'university_map_center_updated','university',tenant.id,JSON.stringify({latitude,longitude,zoom,status,source:verified?source:''})).run();
-    return json({ok:true,status});
-  }
   if(url.pathname==='/api/admin/roles'&&request.method==='POST') {
     const platform=hasRole(user,['platform_admin']),universityAdmin=hasRole(user,['university_admin']);
     if(!platform&&!universityAdmin)return json({error:'Administrator permission required.'},403);
@@ -377,11 +289,14 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     const token=cookieValue(request,'waymark_session');
     await env.DB.prepare("UPDATE users SET password_hash=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?").bind(await makePassword(newPassword),user.id).run();
     await env.DB.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').bind(user.id,await sha256(token)).run();
+    await env.DB.prepare("UPDATE recovery_tokens SET revoked_at="+now+" WHERE user_id=? AND used_at='' AND revoked_at=''").bind(user.id).run();
+    await audit(env,user.university_id,user.id,'password_changed','user',user.id,{}).run();
     return json({ok:true,message:'Password changed. Other sessions have been signed out.'});
   }
   if(url.pathname==='/api/communities'&&request.method==='GET') {
-    const rows=await env.DB.prepare("SELECT c.id,c.area,c.title,c.course_code,c.description,c.status,c.created_at,u.name AS creator,(SELECT COUNT(*) FROM community_memberships m WHERE m.community_id=c.id) AS member_count FROM communities c JOIN users u ON u.id=c.created_by WHERE c.university_id=? AND c.status='active' AND (?='' OR c.area=?) AND (?='' OR c.title LIKE ? OR c.course_code LIKE ?) ORDER BY c.created_at DESC LIMIT 100")
-      .bind(user.university_id,url.searchParams.get('area')||'',url.searchParams.get('area')||'',(url.searchParams.get('q')||'').trim(),'%'+(url.searchParams.get('q')||'').trim()+'%','%'+(url.searchParams.get('q')||'').trim()+'%').all<Record<string,unknown>>();
+    const rows=await env.DB.prepare("SELECT c.id,c.area,c.title,c.course_code,c.description,c.status,c.created_at,u.name AS creator,(SELECT COUNT(*) FROM community_memberships m WHERE m.community_id=c.id) AS member_count,(SELECT COUNT(*) FROM community_memberships m WHERE m.community_id=c.id AND m.user_id=?) AS joined FROM communities c JOIN users u ON u.id=c.created_by WHERE c.university_id=? AND c.status='active' AND (?='' OR c.area=?) AND (?='' OR c.title LIKE ? OR c.course_code LIKE ?) ORDER BY c.created_at DESC LIMIT 100")
+      
+      .bind(user.id,user.university_id,url.searchParams.get('area')||'',url.searchParams.get('area')||'',(url.searchParams.get('q')||'').trim(),likePattern(url.searchParams.get('q')),likePattern(url.searchParams.get('q'))).all<Record<string,unknown>>();
     return json({items:rows.results});
   }
   if(url.pathname==='/api/communities'&&request.method==='POST') {
@@ -423,6 +338,8 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     const postId=postMatch[1],sub=postMatch[2]||'';
     const post=await env.DB.prepare("SELECT p.id,p.community_id,p.user_id,p.content,p.status,c.university_id FROM community_posts p JOIN communities c ON c.id=p.community_id WHERE p.id=? AND c.university_id=?").bind(postId,user.university_id).first<{id:string;community_id:string;user_id:string;content:string;status:string;university_id:string}>();
     if(!post)return json({error:'Post not found.'},404);
+    const moderator=sub==='moderate';
+    if(post.status!=='published'&&!moderator)return json({error:'Post not found.'},404);
     if(sub==='comments'&&request.method==='GET') {
       const rows=await env.DB.prepare("SELECT c.id,c.user_id,c.content,c.created_at,u.name AS author FROM community_comments c JOIN users u ON u.id=c.user_id WHERE c.post_id=? AND c.status='published' ORDER BY c.created_at ASC LIMIT 100").bind(postId).all<Record<string,unknown>>();return json({items:rows.results});
     }
@@ -438,7 +355,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
       const id=crypto.randomUUID();await env.DB.prepare("INSERT INTO content_reports(id,university_id,reporter_id,target_type,target_id,reason) VALUES(?,?,?,'post',?,?)").bind(id,user.university_id,user.id,postId,reason).run();return json({id,status:'open'},201);
     }
     if(sub==='moderate'&&request.method==='PATCH') {
-      const allowed=await env.DB.prepare("SELECT 1 AS ok FROM user_roles WHERE user_id=? AND role IN ('platform_admin','university_admin','moderator') AND (university_id=? OR university_id IS NULL) LIMIT 1").bind(user.id,user.university_id).first<{ok:number}>();if(!allowed)return json({error:'Moderator permission required.'},403);
+      const allowed=await env.DB.prepare("SELECT 1 AS ok FROM user_roles WHERE user_id=? AND ((role IN ('university_admin','moderator') AND university_id=?) OR (role='platform_admin' AND university_id IS NULL)) LIMIT 1").bind(user.id,user.university_id).first<{ok:number}>();if(!allowed)return json({error:'Moderator permission required.'},403);
       let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}const status=text(body.status,20,true);if(status!=='published'&&status!=='hidden'&&status!=='removed')return json({error:'Invalid moderation status.'},400);
       await env.DB.prepare('UPDATE community_posts SET status=?,updated_at=strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE id=?').bind(status,postId).run();
       await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),user.university_id,user.id,'community_post_moderated','post',postId,JSON.stringify({status})).run();return json({ok:true,status});
@@ -456,19 +373,27 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
       return json({error:'Profile fields are invalid.'},400);
     const workspace=JSON.stringify({entries,readNoticeIds:readNoticeIds.filter((id):id is string=>typeof id==='string').slice(0,500)});
     if(workspace.length>150000)return json({error:'Workspace is too large.'},413);
-    await env.DB.prepare("UPDATE users SET name=?,faculty=?,department=?,level=?,workspace_data=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND university_id=?")
-      .bind(text(p.name,100,true),text(p.faculty,160),text(p.department,160),text(p.level,40),workspace,user.id,user.university_id).run();
-    return json({ok:true});
+    const baseRev=body.baseRev;
+    if(typeof baseRev!=='number'||!Number.isInteger(baseRev)||baseRev<0)return json({error:'Workspace revision is required.'},400);
+    // Compare and swap: a stale device gets the newer copy back instead of overwriting it.
+    const saved=await env.DB.prepare("UPDATE users SET name=?,faculty=?,department=?,level=?,workspace_data=?,workspace_rev=workspace_rev+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND university_id=? AND workspace_rev=?")
+      .bind(text(p.name,100,true),text(p.faculty,160),text(p.department,160),text(p.level,40),workspace,user.id,user.university_id,baseRev).run();
+    if(!saved.meta.changes) {
+      const current=await env.DB.prepare('SELECT name,faculty,department,level,workspace_data,workspace_rev FROM users WHERE id=?').bind(user.id).first<{name:string;faculty:string;department:string;level:string;workspace_data:string;workspace_rev:number}>();
+      const merged=safeUser({...user,...current!,workspace_data:current!.workspace_data});
+      return json({error:'Your workspace changed on another device.',conflict:true,workspaceRev:merged.workspaceRev,entries:merged.entries,readNoticeIds:merged.readNoticeIds,profile:{name:merged.name,faculty:merged.faculty,department:merged.department,level:merged.level}},409);
+    }
+    return json({ok:true,workspaceRev:baseRev+1});
   }
   if(url.pathname==='/api/workspace'&&request.method==='GET')return json({workspace:safeUser(user)});
   return json({error:'Not found'},404);
 }
 export default {
   async fetch(request:Request,env:Env,ctx?:{waitUntil(promise:Promise<unknown>):void}):Promise<Response> {
+    const defer:Defer=async promise=>{if(ctx)ctx.waitUntil(promise);else await promise};
     const url=new URL(request.url);
     if(!url.pathname.startsWith('/api/'))return env.ASSETS?env.ASSETS.fetch(request):previewPage();
     if(request.method==='OPTIONS')return validOrigin(request,url)?addCors(request,url,new Response(null,{status:204})):json({error:'Cross-site request rejected'},403);
-    const defer:Defer=async promise=>{if(ctx)ctx.waitUntil(promise);else await promise};
     try{return addCors(request,url,await routeApi(request,env,url,defer))}catch{return addCors(request,url,json({error:'The request could not be completed.'},500))}
   }
 };

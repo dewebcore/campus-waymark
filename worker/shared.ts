@@ -11,9 +11,9 @@ export interface Env {
   DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string;
   PAYSTACK_MODE?:string; PAYSTACK_SECRET_KEY?:string; PAYSTACK_WEBHOOK_SECRET?:string; PAYMENT_ITEMS?:string;
   EMAIL_RELAY_URL?:string; EMAIL_RELAY_TOKEN?:string;
-  OWNER_BOOTSTRAP_SECRET?:string; OWNER_BOOTSTRAP_ALLOW_PENDING?:string;
+  OWNER_BOOTSTRAP_SECRET?:string;
 }
-export type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string;roles?:string[]};
+export type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string;workspace_rev?:number;roles?:string[]};
 // Cloudflare's production runtime rejects PBKDF2 above 100,000 iterations (local workerd does not).
 export const passwordRounds=100000;
 export const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -67,18 +67,20 @@ export async function rateAllowed(request:Request,env:Env,scope:string,subject:s
   const key=await sha256(scope+'|'+ip+'|'+subject.toLowerCase());
   await env.DB.prepare("INSERT INTO auth_attempts(attempt_key,attempts,window_started_at) VALUES(?,1,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(attempt_key) DO UPDATE SET attempts=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN 1 ELSE auth_attempts.attempts+1 END,window_started_at=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE auth_attempts.window_started_at END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
     .bind(key).run();
+  if(crypto.getRandomValues(new Uint8Array(1))[0]<6)await env.DB.prepare("DELETE FROM auth_attempts WHERE datetime(window_started_at,'+1 day')<datetime('now')").run();
   const row=await env.DB.prepare('SELECT attempts FROM auth_attempts WHERE attempt_key=?').bind(key).first<{attempts:number}>();
   return (row?.attempts||0)<=max;
 }
+const turnstileHosts=new Set(['dewebcore.github.io','campus-waymark.pages.dev']);
 export async function verifyTurnstile(request:Request,env:Env,token:string,action:string) {
   if(!env.TURNSTILE_SECRET_KEY||!token)return {ok:false,unavailable:!env.TURNSTILE_SECRET_KEY};
   try {
     const response=await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret:env.TURNSTILE_SECRET_KEY,response:token,remoteip:request.headers.get('CF-Connecting-IP')||undefined,idempotency_key:crypto.randomUUID()})});
     if(!response.ok)return {ok:false,unavailable:true};
     const result=await response.json() as {success?:boolean;action?:string;hostname?:string};
-    const origin=request.headers.get('Origin');
-    const expectedHost=origin?new URL(origin).hostname:new URL(request.url).hostname;
-    return {ok:result.success===true&&result.action===action&&result.hostname===expectedHost,unavailable:false};
+    // Only hostnames that really serve the widget are accepted, whatever the Origin header says.
+    const hostOk=typeof result.hostname==='string'&&(turnstileHosts.has(result.hostname)||result.hostname===new URL(request.url).hostname);
+    return {ok:result.success===true&&result.action===action&&hostOk,unavailable:false};
   }catch{return {ok:false,unavailable:true}}
 }
 export function safeEqual(left:string,right:string) {

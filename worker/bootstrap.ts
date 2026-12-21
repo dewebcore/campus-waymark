@@ -14,12 +14,11 @@ export async function claimOwner(request:Request,env:Env):Promise<Response> {
   if(!safeEqual(await sha256(secret),await sha256(configured)))return refused();
   const row=await env.DB.prepare("SELECT id,university_id,password_hash,verification_status FROM users WHERE email=? AND status='active'").bind(email).first<{id:string;university_id:string;password_hash:string;verification_status:string}>();
   if(!row||!await checkPassword(password,row.password_hash))return refused();
-  if(row.verification_status!=='verified'&&!(row.verification_status==='pending'&&env.OWNER_BOOTSTRAP_ALLOW_PENDING==='true'))return refused();
+  // Holding the secret is not identity: the account must already have passed manual verification.
+  if(row.verification_status!=='verified')return refused();
   const claim=crypto.randomUUID(),claimed='SELECT user_id FROM owner_claim WHERE claim_id=?';
   const results=await env.DB.batch([
     env.DB.prepare("INSERT OR IGNORE INTO owner_claim(id,user_id,claim_id) SELECT 1,?,? WHERE NOT EXISTS(SELECT 1 FROM user_roles WHERE role='platform_admin')").bind(row.id,claim),
-    env.DB.prepare("UPDATE users SET verification_status='verified',verified_by='owner-bootstrap',verified_at="+now+" WHERE verification_status='pending' AND id IN ("+claimed+")").bind(claim),
-    env.DB.prepare("UPDATE manual_verification_requests SET status='approved',reviewed_by='owner-bootstrap',reviewed_at="+now+" WHERE status='pending' AND user_id IN ("+claimed+")").bind(claim),
     env.DB.prepare("INSERT INTO user_roles(user_id,university_id,role,granted_by) SELECT user_id,NULL,'platform_admin',user_id FROM owner_claim WHERE claim_id=?").bind(claim),
     env.DB.prepare("INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) SELECT ?,?,user_id,'owner_bootstrapped','user',user_id,'{}' FROM owner_claim WHERE claim_id=?").bind(crypto.randomUUID(),row.university_id,claim)
   ]);
