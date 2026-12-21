@@ -65,7 +65,9 @@ function App() {
  const [connection,setConnection]=useState('Local workspace');
  const [nextOffset,setNextOffset]=useState<number|null>(null);
  const [loadingCatalog,setLoadingCatalog]=useState(false);
+ const [universities,setUniversities]=useState<string[]>([]);
  const apiBase=getApiOrigin();
+ useEffect(()=>{let current=true;fetch(apiBase+'/api/universities').then(async response=>{if(!response.ok)throw Error();return await response.json() as {items?:{name?:string}[]}}).then(data=>{if(current)setUniversities((data.items||[]).map(item=>String(item.name||'')).filter(Boolean))}).catch(()=>{if(current)setNotice('University list is unavailable. You can still use the local planner.')});return()=>{current=false}},[apiBase]);
  useEffect(()=>{
   let current=true;
   fetch(apiBase+'/api/me',{credentials:'include'}).then(async response=>{
@@ -178,7 +180,7 @@ function App() {
  <section className="panel"><div className="panel-head"><h3>Quick access</h3></div>{(['academic','campus','opportunities','community'] as Area[]).map(p=><button className="quick" key={p} onClick={()=>go(p)}><span className="entry-icon"><Icon page={p}/></span><strong>{names[p]}</strong><span>→</span></button>)}</section></div>
  {highlights.length>0&&<section className="panel directory-list"><div className="panel-head"><h3>From your campus</h3><span className="meta">Matched to your profile</span></div>{highlights.map(row)}</section>}
  </>:page==='profile'?<><div className="eyebrow">WORKSPACE</div><h1>Profile & settings</h1><p className="sub">{account?'Your account syncs planner data to Campus Waymark.':'Create an account to save your planner across devices.'}</p>
- <AccountPanel account={account} profile={workspace.profile} onAuthenticated={user=>{
+ <AccountPanel account={account} profile={workspace.profile} universities={universities} onAuthenticated={user=>{
   setAccount(user);setWorkspace(old=>({profile:{name:user.name,university:user.university,faculty:user.faculty,department:user.department,level:user.level},
    entries:[...user.entries,...old.entries.filter(local=>!user.entries.some(remote=>remote.id===local.id))],
    readNoticeIds:[...new Set([...(user.readNoticeIds||[]),...(old.readNoticeIds||[])])]}));setAccountReady(true);setNotice('Signed in. Your workspace is syncing.');
@@ -186,7 +188,7 @@ function App() {
   await fetch(apiBase+'/api/auth/logout',{method:'POST',credentials:'include'});setAccount(null);setNotice('You are signed out. This browser keeps its local workspace.');
  }}/>
  {account&&<PasswordChangeForm apiBase={apiBase}/>}
- <ProfileForm profile={workspace.profile} lockedUniversity={!!account} onSave={profile=>{setWorkspace(w=>({...w,profile}));setNotice('Profile saved.')}}/></>:
+ <ProfileForm profile={workspace.profile} lockedUniversity={!!account} universities={universities} onSave={profile=>{setWorkspace(w=>({...w,profile}));setNotice('Profile saved.')}}/></>:
  <><div className="eyebrow">STUDENT WORKSPACE</div><div className="page-title"><h1>{names[page]}</h1><button className="primary" onClick={()=>add(page)}>+ Add entry</button></div>
  <p className="sub">{descriptions[page]}</p>
  {page==='finance'&&<><div className="period-control"><label>Summary period <select value={period} onChange={e=>setPeriod(e.target.value as typeof period)}><option value="all">All time</option><option value="week">This week</option><option value="month">This month</option></select></label></div>
@@ -262,8 +264,10 @@ function TurnstileChallenge({apiBase,action,onToken}:{apiBase:string;action:'log
  },[siteKey,action,onToken]);
  return <div className="turnstile-box"><div ref={host}/>{!siteKey&&!error&&<span className="meta">Loading Cloudflare security check…</span>}{error&&<span className="meta" role="status">{error}</span>}</div>;
 }
-function AccountPanel({account,profile,onAuthenticated,onLogout}:{account:AccountUser|null;profile:Workspace['profile'];onAuthenticated:(user:AccountUser&{entries:Entry[];readNoticeIds:string[]})=>void;onLogout:()=>Promise<void>}) {
+function AccountPanel({account,profile,universities,onAuthenticated,onLogout}:{account:AccountUser|null;profile:Workspace['profile'];universities:string[];onAuthenticated:(user:AccountUser&{entries:Entry[];readNoticeIds:string[]})=>void;onLogout:()=>Promise<void>}) {
  const [mode,setMode]=useState<'login'|'register'|'verify'>('login'),[error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[token,setToken]=useState(''),[challengeVersion,setChallengeVersion]=useState(0);
+ const [selectedUniversity,setSelectedUniversity]=useState(profile.university);
+ useEffect(()=>{if(universities.length&&!universities.includes(selectedUniversity))setSelectedUniversity(universities[0])},[universities,selectedUniversity]);
  const apiBase=getApiOrigin();
  if(account)return <section className="panel account-card"><div><span className="pill">Signed in</span><h2>{account.name}</h2><p>{account.email}</p><p className="meta">{account.university} · {account.department||'Department not set'}</p></div><button className="danger" onClick={()=>void onLogout()}>Sign out</button></section>;
  const submit=async(event:React.FormEvent<HTMLFormElement>)=>{
@@ -272,7 +276,7 @@ function AccountPanel({account,profile,onAuthenticated,onLogout}:{account:Accoun
   const payload:Record<string,string>={email,turnstileToken:token};
   let endpoint='login';
   if(mode==='login')payload.password=String(form.get('password')||'');
-  if(mode==='register'){endpoint='register';Object.assign(payload,{password:String(form.get('password')||''),name:String(form.get('name')||''),faculty:String(form.get('faculty')||''),department:String(form.get('department')||''),level:String(form.get('level')||''),university:profile.university,securityQuestion:manualQuestion,securityAnswer:String(form.get('securityAnswer')||'')})}
+  if(mode==='register'){endpoint='register';Object.assign(payload,{password:String(form.get('password')||''),name:String(form.get('name')||''),faculty:String(form.get('faculty')||''),department:String(form.get('department')||''),level:String(form.get('level')||''),university:selectedUniversity,securityQuestion:manualQuestion,securityAnswer:String(form.get('securityAnswer')||'')})}
   if(mode==='verify'){endpoint='verification/check';Object.assign(payload,{securityQuestion:manualQuestion,securityAnswer:String(form.get('securityAnswer')||'')})}
   try{
    const response=await fetch(apiBase+'/api/auth/'+endpoint,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
@@ -286,13 +290,13 @@ function AccountPanel({account,profile,onAuthenticated,onLogout}:{account:Accoun
  const challengeAction=mode==='verify'?'manual-check':mode;
  return <section className="panel account-panel"><div className="panel-head"><h2>{mode==='login'?'Sign in':mode==='register'?'Create your student account':'Manual verification check'}</h2><span className="meta">Private planner sync</span></div>
  <form className="form" onSubmit={submit}>
- {mode==='register'&&<><label>Full name<input name="name" required maxLength={100}/></label><label>Faculty<input name="faculty" required maxLength={160} defaultValue={profile.faculty}/></label><label>Department<input name="department" required maxLength={160} defaultValue={profile.department}/></label><label>Academic level<input name="level" required maxLength={40} defaultValue={profile.level}/></label></>}
+ {mode==='register'&&<><label>University<select name="university" required value={universities.includes(selectedUniversity)?selectedUniversity:''} onChange={e=>setSelectedUniversity(e.target.value)}><option value="" disabled>Select your university</option>{universities.map(name=><option key={name} value={name}>{name}</option>)}</select>{universities.length===0&&<span className="meta">University options could not load. Try again when online.</span>}</label><label>Full name<input name="name" required maxLength={100}/></label><label>Faculty<input name="faculty" required maxLength={160} defaultValue={profile.faculty}/></label><label>Department<input name="department" required maxLength={160} defaultValue={profile.department}/></label><label>Academic level<input name="level" required maxLength={40} defaultValue={profile.level}/></label></>}
  <label>Email<input name="email" type="email" autoComplete="email" required maxLength={254}/></label>
  {mode!=='verify'&&<label>Password<input name="password" type="password" autoComplete={mode==='login'?'current-password':'new-password'} required minLength={mode==='register'?12:1} maxLength={128}/>{mode==='register'&&<span className="meta">Use at least 12 characters.</span>}</label>}
  {mode!=='login'&&<label>{manualQuestion}<input name="securityAnswer" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use a unique phrase, not a biographical fact. It is hashed and used only as one manual review signal; it cannot approve or unlock an account.</span></label>}
  <TurnstileChallenge key={mode+challengeVersion} apiBase={apiBase} action={challengeAction} onToken={setToken}/>
  {message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}
- <button className="primary" disabled={busy||!token}>{busy?'Working…':mode==='login'?'Sign in':mode==='register'?'Submit for manual review':'Check verification details'}</button>
+ <button className="primary" disabled={busy||!token||(mode==='register'&&universities.length===0)}>{busy?'Working…':mode==='login'?'Sign in':mode==='register'?'Submit for manual review':'Check verification details'}</button>
  <button className="text-button" type="button" onClick={()=>{setError('');setMessage('');setToken('');setMode(mode==='login'?'register':'login')}}>{mode==='login'?'New here? Create an account':'Back to sign in'}</button>
  {mode==='login'&&<button className="text-button" type="button" onClick={()=>{setError('');setMessage('');setMode('verify')}}>Check manual verification</button>}
  <p className="meta">Registration requires a manual student check. Email delivery and automated password recovery are not used.</p>
@@ -303,9 +307,9 @@ function PasswordChangeForm({apiBase}:{apiBase:string}) {
  const submit=async(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget;if(!token){setError('Complete the Cloudflare security check first.');return}const values=new FormData(form);setBusy(true);setError('');setMessage('');try{const response=await fetch(apiBase+'/api/auth/password/change',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({currentPassword:values.get('currentPassword'),newPassword:values.get('newPassword'),turnstileToken:token})});const data=await response.json() as {error?:string;message?:string};if(!response.ok)throw Error(data.error||'Unable to change password.');setMessage(data.message||'Password changed.');form.reset()}catch(err){setError(err instanceof Error?err.message:'Unable to change password.')}finally{setToken('');setVersion(v=>v+1);setBusy(false)}};
  return <section className="panel account-panel"><div className="panel-head"><h2>Password</h2><span className="meta">Change your account password</span></div><form className="form" onSubmit={submit}><label>Current password<input name="currentPassword" type="password" autoComplete="current-password" required maxLength={128}/></label><label>New password<input name="newPassword" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/><span className="meta">Use at least 12 characters.</span></label><TurnstileChallenge key={version} apiBase={apiBase} action="password-change" onToken={setToken}/>{message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}<button className="primary" disabled={busy||!token}>{busy?'Working…':'Change password'}</button></form></section>;
 }
-function ProfileForm({profile,lockedUniversity,onSave}:{profile:Workspace['profile'];lockedUniversity:boolean;onSave:(p:Workspace['profile'])=>void}) {
+function ProfileForm({profile,lockedUniversity,universities,onSave}:{profile:Workspace['profile'];lockedUniversity:boolean;universities:string[];onSave:(p:Workspace['profile'])=>void}) {
  const [draft,setDraft]=useState(profile);
- return <form className="panel form" onSubmit={e=>{e.preventDefault();onSave(draft)}}>{(['name','university','faculty','department','level'] as const).map(k=><label key={k}>{k[0].toUpperCase()+k.slice(1)}<input required={k==='name'||k==='university'} readOnly={k==='university'&&lockedUniversity} value={draft[k]} onChange={e=>setDraft({...draft,[k]:e.target.value})}/></label>)}<button className="primary">Save profile</button><p className="meta">Planner entries stay in this browser while signed out.</p></form>
+ return <form className="panel form" onSubmit={e=>{e.preventDefault();onSave(draft)}}>{(['name','university','faculty','department','level'] as const).map(k=><label key={k}>{k[0].toUpperCase()+k.slice(1)}{k==='university'?<select required disabled={lockedUniversity||universities.length===0} value={draft.university} onChange={e=>setDraft({...draft,university:e.target.value})}>{!universities.includes(draft.university)&&<option value={draft.university}>{draft.university}</option>}{universities.map(name=><option key={name} value={name}>{name}</option>)}</select>:<input required={k==='name'} value={draft[k]} onChange={e=>setDraft({...draft,[k]:e.target.value})}/>}</label>)}<button className="primary">Save profile</button><p className="meta">Planner entries stay in this browser while signed out.</p></form>
 }
 function EntryEditor({entry,onSave,onClose,onRemove,existing}:{entry:Entry;onSave:(e:Entry)=>void;onClose:()=>void;onRemove:(id:string)=>void;existing:boolean}) {
  const [draft,setDraft]=useState(entry);

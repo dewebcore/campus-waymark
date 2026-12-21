@@ -4,13 +4,13 @@
 
 The React client uses a local workspace model for academic schedules and assessments, personal finance tracking, onboarding, opportunity tracking, campus saves and action items. Browser local storage supports signed-out use. When signed in, the client syncs the workspace through the Worker and stores each account's JSON workspace on its own user record. Workspace writes are validated and scoped to the authenticated user and university.
 
-The Worker serves the frontend assets, published institutional catalog, account routes and university-scoped community routes. D1 stores accounts, session token hashes, catalog content, communities, memberships, posts, comments, reports, administrative role assignments, audit records, notifications, payment state and manual verification requests. Queries use prepared statements. Registration, login and password changes require server-validated Turnstile tokens. New accounts stay pending for an operator's offline student check.
+The Worker serves the frontend assets, a database-driven list of provisioned universities, published institutional catalog, account routes and university-scoped community routes. D1 stores accounts, session token hashes, catalog content, communities, memberships, posts, comments, reports, administrative role assignments, audit records, notifications, payment state and manual verification requests. Queries use prepared statements. Registration, login and password changes require server-validated Turnstile tokens. New accounts stay pending for an operator's offline student check. OAU is currently the only provisioned university; adding an institution requires an operator to provision its tenant and verified content first.
 
 ## University content and provenance
 
 Catalog rows carry a source, verification label, status, publication timestamp, targeting fields and optional editorial attribution. Public catalog reads include only `Published` rows. The UI keeps local personal entries separate from catalog results. The bundled OAU directory is an attributed list of public names and links. It does not claim surveyed map coordinates or verified walking directions.
 
-Community content is limited to the account's university. A student joins before posting or commenting. Reports record the reporter, target and reason. Moderator actions require a matching university role (or a platform role) and write an audit entry. Role bootstrap and a complete administration console remain to be configured.
+Community content is limited to the account's university. A student joins before posting or commenting. Reports record the reporter, target and reason. Moderator actions require a matching university role (or a platform role) and write an audit entry. Role bootstrap and a complete administration console remain to be configured, so a university cannot yet operate reviews, reports, or catalog publishing from the product UI.
 
 ## Personal finance
 

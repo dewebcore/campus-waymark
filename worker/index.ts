@@ -104,7 +104,18 @@ function addCors(request:Request,url:URL,response:Response) {
 async function readBody(request:Request) {
   const length=Number(request.headers.get('Content-Length')||0);
   if(length>160000)throw new Error('payload-too-large');
-  const data=await request.json();
+  if(!request.body)throw new Error('invalid-body');
+  const reader=request.body.getReader(),chunks:Uint8Array[]=[];let total=0;
+  try {
+    while(true) {
+      const {done,value}=await reader.read();if(done)break;
+      total+=value.byteLength;
+      if(total>160000){await reader.cancel();throw new Error('payload-too-large')}
+      chunks.push(value);
+    }
+  } finally {reader.releaseLock()}
+  const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength}
+  let data:unknown;try{data=JSON.parse(new TextDecoder().decode(bytes))}catch{throw new Error('invalid-body')}
   if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('invalid-body');
   return data as Record<string,unknown>;
 }
@@ -143,6 +154,10 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
     return json({service:'Campus Waymark',database:result.results[0]?.ready===1});
   }
   if(url.pathname==='/api/config'&&request.method==='GET')return json({turnstileSiteKey:env.TURNSTILE_SITE_KEY||''});
+  if(url.pathname==='/api/universities'&&request.method==='GET') {
+    const result=await env.DB.prepare('SELECT id,name,slug FROM universities ORDER BY name COLLATE NOCASE LIMIT 200').all<{id:string;name:string;slug:string}>();
+    return json({items:result.results});
+  }
   if(url.pathname==='/api/auth/verification/check'&&request.method==='POST') {
     if(!validOrigin(request,url))return json({error:'Cross-site request rejected'},403);
     let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
@@ -285,10 +300,12 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
     if(sub==='comments'&&request.method==='POST') {
       const member=await env.DB.prepare('SELECT 1 AS ok FROM community_memberships WHERE community_id=? AND user_id=?').bind(post.community_id,user.id).first<{ok:number}>();if(!member)return json({error:'Join this community before commenting.'},403);
       let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}const content=text(body.content,4000,true);if(!content)return json({error:'Comment text must be between 1 and 4000 characters.'},400);
+      if(!await rateAllowed(request,env,'community-comment',user.id,40))return json({error:'Too many comments. Try again later.'},429);
       const id=crypto.randomUUID();await env.DB.prepare('INSERT INTO community_comments(id,post_id,user_id,content) VALUES(?,?,?,?)').bind(id,postId,user.id,content).run();return json({id,post_id:postId,user_id:user.id,content,author:user.name},201);
     }
     if(sub==='report'&&request.method==='POST') {
       let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}const reason=text(body.reason,1000,true);if(!reason)return json({error:'Describe the concern.'},400);
+      if(!await rateAllowed(request,env,'content-report',user.id,10))return json({error:'Too many reports. Try again later.'},429);
       const id=crypto.randomUUID();await env.DB.prepare("INSERT INTO content_reports(id,university_id,reporter_id,target_type,target_id,reason) VALUES(?,?,?,'post',?,?)").bind(id,user.university_id,user.id,postId,reason).run();return json({id,status:'open'},201);
     }
     if(sub==='moderate'&&request.method==='PATCH') {

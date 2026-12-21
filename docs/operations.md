@@ -18,7 +18,7 @@ Before remote migration:
 4. Apply only pending additive migrations. Do not reset, recreate or rename the database or binding.
 5. Verify the schema, then deploy the Worker and assets.
 
-Registration now requires a valid Turnstile token, stores the account as pending, and creates a manual review request. Login and password changes require fresh Turnstile tokens verified by the Worker using the Cloudflare `TURNSTILE_SECRET_KEY`. Verification checks bind the returned hostname to the current Worker hostname and require the expected action. The existing secret stays in Cloudflare and must never be added to Wrangler vars or source control. The account API uses PBKDF2 password and private-phrase hashes, hashed session tokens, seven-day secure HttpOnly SameSite=Lax cookies, input bounds, origin checks and database-backed attempt throttles. These controls have not had an independent security review.
+Registration now requires a valid Turnstile token, stores the account as pending, and creates a manual review request. Login and password changes require fresh Turnstile tokens verified by the Worker using the Cloudflare `TURNSTILE_SECRET_KEY`. Verification checks bind the returned hostname to the request's allowlisted frontend origin and require the expected action. The existing secret stays in Cloudflare and must never be added to Wrangler vars or source control. The account API uses PBKDF2 password and private-phrase hashes, hashed session tokens, seven-day Secure HttpOnly SameSite=None Partitioned cookies, input bounds, origin checks and database-backed attempt throttles. These controls have not had an independent security review.
 
 ## Manual account review without email or a custom domain
 
@@ -87,11 +87,15 @@ Community moderation checks `user_roles` for `platform_admin`, `university_admin
 
 Catalog rows support pending/published status and source and verification metadata. Public API reads return published rows only. No full remote catalog editor or user-management dashboard is currently exposed.
 
+## Provision another university
+
+The registration and signed-out profile selectors read from `/api/universities`. A tenant is not ready merely because a row exists. Before exposing it to students, an authorized operator must add its university row in D1, prepare reviewed catalog content and sources, assign university-specific verification and moderation operators, document the institution's identity-check and escalation process, and test two separate accounts for cross-university data isolation. Do not bulk-copy OAU catalog content into another tenant. The deployed database currently has only the OAU tenant, so registration is still OAU-only until this process is completed for another institution.
+
 ## Payments and external services
 
 Payment tables support provider references, transaction state and idempotent provider event identifiers. No provider credentials are set, and there are no live transaction initiation or webhook verification endpoints. Do not initiate or represent payments as verified until Paystack or Remita signing and server-side verification are implemented with test credentials first.
 
-Turnstile and email delivery are not configured. The PWA caches app assets only, not API responses or private account data.
+Turnstile server-side verification is configured on the Worker; confirm the Cloudflare Turnstile widget allows both `campus-waymark.pages.dev` and `dewebcore.github.io`. Email delivery is not configured. The PWA caches app assets only, not API responses or private account data.
 
 ## Deployment verification
 
