@@ -43,7 +43,7 @@ test('account sessions persist workspaces and keep student records separate', as
     const env={DB:{prepare(query:string){
       const statement=db.prepare(query);let values:unknown[]=[];
       return {bind(...args:unknown[]){values=args;return this;},async all(){return {results:statement.all(...values),success:true,meta:{changes:0}}},async first(){return statement.get(...values)||null},async run(){const result=statement.run(...values);return {results:[],success:true,meta:{changes:result.changes}}}};
-    }},ASSETS:{fetch:async()=>new Response('shell')},TURNSTILE_SECRET_KEY:'test-secret'};
+    },async batch(statements:{run:()=>Promise<unknown>}[]){const results=[];for(const statement of statements)results.push(await statement.run());return results}},ASSETS:{fetch:async()=>new Response('shell')},TURNSTILE_SECRET_KEY:'test-secret'};
     globalThis.fetch=async(input,init)=>{
       if(String(input)==='https://challenges.cloudflare.com/turnstile/v0/siteverify'){
         const payload=JSON.parse(String(init?.body||'{}')) as {response?:string};
@@ -85,6 +85,7 @@ test('account sessions persist workspaces and keep student records separate', as
     const registered=await login.json() as {user:{id:string;entries:unknown[]}};
     assert.equal(registered.user.entries.length,0);
     const cookieHeader=(login.headers.get('set-cookie')||'').split(';')[0];
+    assert.equal((await send('/api/admin/verification','GET',undefined,cookieHeader)).status,403);
     const createdCommunity=await send('/api/communities','POST',{area:'course',title:'PHY 201 study group',courseCode:'PHY 201',description:'Weekly revision'},cookieHeader);
     assert.equal(createdCommunity.status,201);
     const community=await createdCommunity.json() as {id:string};
@@ -95,6 +96,30 @@ test('account sessions persist workspaces and keep student records separate', as
     assert.equal((await send('/api/posts/'+post.id+'/comments','POST',{content:'I can bring notes.'},cookieHeader)).status,201);
     assert.equal((await send('/api/posts/'+post.id+'/report','POST',{reason:'Potentially incorrect details'},cookieHeader)).status,201);
     assert.equal((await send('/api/posts/'+post.id+'/moderate','PATCH',{status:'hidden'},cookieHeader)).status,403);
+    db.prepare("INSERT INTO user_roles(user_id,university_id,role) VALUES((SELECT id FROM users WHERE email='one@example.test'),'oau','university_admin')").run();
+    const adminQueue=await send('/api/admin/reports','GET',undefined,cookieHeader);
+    assert.equal((await adminQueue.json() as {items:unknown[]}).items.length,1);
+    const catalogSubmission=await send('/api/admin/catalog','POST',{area:'announcements',title:'Official notice',detail:'Confirmed term dates',source:'https://oau.edu.ng/term-dates'},cookieHeader);
+    assert.equal(catalogSubmission.status,201);
+    const pendingCatalog=await send('/api/admin/catalog','GET',undefined,cookieHeader);
+    const catalogItems=(await pendingCatalog.json() as {items:{id:string}[]}).items;
+    assert.equal(catalogItems.length,1);
+    assert.equal((await send('/api/admin/catalog/'+catalogItems[0].id,'PATCH',{status:'Published'},cookieHeader)).status,200);
+    const reportRows=await db.prepare("SELECT id FROM content_reports WHERE status='open'").all() as {id:string}[];
+    assert.equal((await send('/api/admin/reports/'+reportRows[0].id,'PATCH',{status:'resolved',targetStatus:'hidden',note:'Confirmed policy violation'},cookieHeader)).status,200);
+    db.prepare("INSERT INTO user_roles(user_id,university_id,role) VALUES((SELECT id FROM users WHERE email='one@example.test'),NULL,'platform_admin')").run();
+    const provisioned=await send('/api/admin/universities','POST',{name:'North Example University',slug:'north-example'},cookieHeader);
+    assert.equal(provisioned.status,201);
+    assert.equal((await send('/api/admin/roles','POST',{email:'one@example.test',university:'Obafemi Awolowo University',role:'moderator'},cookieHeader)).status,200);
+    const pendingRegistration=await send('/api/auth/register','POST',{name:'Student Three',email:'three@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'100',securityQuestion,securityAnswer:'third private phrase for student one',turnstileToken:'register-token'});
+    assert.equal(pendingRegistration.status,202);
+    await send('/api/auth/verification/check','POST',{email:'three@example.test',securityQuestion,securityAnswer:'third private phrase for student one',turnstileToken:'manual-three'},cookieHeader);
+    const verificationQueue=await send('/api/admin/verification','GET',undefined,cookieHeader);
+    const verificationItems=(await verificationQueue.json() as {items:{request_id:string;email:string}[]}).items;
+    const thirdRequest=verificationItems.find(item=>item.email==='three@example.test')!;
+    assert.ok(thirdRequest);
+    assert.equal((await send('/api/admin/verification/'+thirdRequest.request_id,'PATCH',{status:'approved',note:'checked offline'},cookieHeader)).status,400);
+    assert.equal((await send('/api/admin/verification/'+thirdRequest.request_id,'PATCH',{status:'approved',identityConfirmed:true,note:'checked offline'},cookieHeader)).status,200);
     const workspace={profile:{name:'Student One',university:'Obafemi Awolowo University',faculty:'Science',department:'Physics',level:'200'},entries:[{id:'course-entry',area:'academic',title:'PHY 201',detail:'Lecture',date:'2027-01-01',category:'Lecture',status:'Open',amount:0,source:''}],readNoticeIds:[]};
     assert.equal((await send('/api/workspace','PUT',workspace,cookieHeader)).status,200);
     const loaded=await send('/api/workspace','GET',undefined,cookieHeader);

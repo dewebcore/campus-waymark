@@ -10,7 +10,7 @@ The Worker serves the frontend assets, a database-driven list of provisioned uni
 
 Catalog rows carry a source, verification label, status, publication timestamp, targeting fields and optional editorial attribution. Public catalog reads include only `Published` rows. The UI keeps local personal entries separate from catalog results. The bundled OAU directory is an attributed list of public names and links. It does not claim surveyed map coordinates or verified walking directions.
 
-Community content is limited to the account's university. A student joins before posting or commenting. Reports record the reporter, target and reason. Moderator actions require a matching university role (or a platform role) and write an audit entry. Role bootstrap and a complete administration console remain to be configured, so a university cannot yet operate reviews, reports, or catalog publishing from the product UI.
+Community content is limited to the account's university. A student joins before posting or commenting. Reports record the reporter, target and reason. Moderator actions require a matching university role (or a platform role) and write an audit entry. The operator console provides tenant-scoped student review, report handling, catalog submission and publication, tenant provisioning, and scoped operator assignment. The first platform administrator still requires a trusted D1 bootstrap.
 
 ## Personal finance
 
@@ -22,4 +22,4 @@ The web manifest and service worker make the app installable and cache its built
 
 ## Remaining integration boundary
 
-Email delivery is not configured. Account approval and password recovery use manual Cloudflare D1 procedures documented in operations.md. Security questions are treated as manual review signals and cannot approve accounts or reset passwords alone. The application does not yet provide a complete administrative dashboard or live payment processing. University portal access and private institutional systems are not used.
+Email delivery is not configured. Account approval is handled by the operator console after offline identity confirmation and the private phrase check; D1 procedures remain as a recovery path. Security questions are treated as manual review signals and cannot approve accounts or reset passwords alone. Password recovery still uses an offline temporary-password process. Live payment processing is not implemented. University portal access and private institutional systems are not used.

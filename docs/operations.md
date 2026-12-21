@@ -83,13 +83,28 @@ The user signs in with Turnstile and the temporary password, then changes it in 
 
 ## Roles and administration
 
-Community moderation checks `user_roles` for `platform_admin`, `university_admin` or `moderator` on the matching university. No administrator account is seeded automatically. Establish the first trusted operator through a separately reviewed, audited operational procedure after confirming the exact account and tenant. Do not grant roles from a public route.
+Community moderation checks `user_roles` for `platform_admin`, `university_admin` or `moderator` on the matching university. No administrator account is seeded automatically. After the first account is verified, bootstrap the platform owner through D1 Console by substituting the owner's account email:
 
-Catalog rows support pending/published status and source and verification metadata. Public API reads return published rows only. No full remote catalog editor or user-management dashboard is currently exposed.
+```sql
+INSERT INTO user_roles(user_id, university_id, role, granted_by)
+SELECT id, NULL, 'platform_admin', id
+FROM users
+WHERE email = lower('REPLACE_WITH_VERIFIED_OWNER_EMAIL')
+  AND status = 'active'
+  AND verification_status = 'verified'
+  AND NOT EXISTS (
+    SELECT 1 FROM user_roles r
+    WHERE r.user_id = users.id AND r.role = 'platform_admin' AND r.university_id IS NULL
+  );
+```
+
+After that one-time bootstrap, platform admins can provision universities and grant university administrator roles in **Profile & settings → University operations**. University administrators can assign moderators only within their own university. Each target account must already be manually verified. Never grant a role to an account based only on an email claim.
+
+University administrators can submit sourced catalog entries and publish or reject pending items in the operator console. Publishing marks the source as reviewed by that university's operator. Public API reads return published rows only.
 
 ## Provision another university
 
-The registration and signed-out profile selectors read from `/api/universities`. A tenant is not ready merely because a row exists. Before exposing it to students, an authorized operator must add its university row in D1, prepare reviewed catalog content and sources, assign university-specific verification and moderation operators, document the institution's identity-check and escalation process, and test two separate accounts for cross-university data isolation. Do not bulk-copy OAU catalog content into another tenant. The deployed database currently has only the OAU tenant, so registration is still OAU-only until this process is completed for another institution.
+The registration and signed-out profile selectors read from `/api/universities`. A platform administrator can create a tenant in the operator console. A tenant is not ready merely because a row exists. Before inviting students, the platform administrator must prepare reviewed institution-specific catalog content and sources, assign university administrators, and record the institution's identity-check and escalation process. University administrators then assign moderators and cover the review queue. Test two separate accounts for cross-university isolation before launch. Do not bulk-copy OAU catalog content into another tenant. The deployed database currently has only the OAU tenant.
 
 ## Payments and external services
 
@@ -107,4 +122,4 @@ The reference URL `https://campus-waymark.pages.dev` is not proof of an active d
 
 The existing D1 catalog schema matched migrations 0001 and 0002, but its Wrangler migration history was empty. Those two existing migrations were recorded in the history table without altering catalog data. Migrations 0003–0005 were then applied to the existing database. The API Worker is at `https://campus-waymark-server.dewebcore.workers.dev`; user-facing sites are `https://campus-waymark.pages.dev` and `https://dewebcore.github.io/campus-waymark`. The dashboard Worker preview shows a link to Cloudflare Pages because that preview runtime does not include static assets. No test account was created in production.
 
-The deployed Worker retains the existing database binding and Turnstile keys. The Pages frontends use credentialed CORS to the Worker API and partitioned Secure HttpOnly cookies. Registration and login use server-side Siteverify, manual review is handled in D1 Console, and password recovery uses an offline operator workflow. A complete in-app administration console, email delivery and live payment integrations remain release work.
+The deployed Worker retains the existing database binding and Turnstile keys. The Pages frontends use credentialed CORS to the Worker API and partitioned Secure HttpOnly cookies. The operator console handles account review, reports, catalog publication, tenant provisioning, and scoped operator assignment after platform-admin bootstrap. Email delivery and live payment integrations remain unavailable. Production role bootstrap and multi-university onboarding have not yet been completed.

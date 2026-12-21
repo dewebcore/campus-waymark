@@ -12,7 +12,7 @@ interface Statement {
 interface Database { prepare(sql:string):Statement; batch<T=unknown>(statements:Statement[]):Promise<D1Result<T>[]> }
 interface Assets { fetch(request:Request):Promise<Response> }
 interface Env { DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string }
-type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string};
+type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string;roles?:string[]};
 const areas = new Set<Area>(['academic','finance','campus','onboarding','community','opportunities','announcements','actions']);
 const manualQuestion='What private phrase did you choose for manual student verification?';
 const frontendOrigins=new Set(['https://dewebcore.github.io','https://campus-waymark.pages.dev','http://localhost:5173','http://127.0.0.1:5173','http://localhost:8787','http://127.0.0.1:8787']);
@@ -76,13 +76,19 @@ function cookie(token:string,maxAge:number) {
 function safeUser(row:UserRow) {
   let workspace:{entries:Entry[];readNoticeIds:string[]}={entries:[],readNoticeIds:[]};
   try {const parsed=JSON.parse(row.workspace_data);if(Array.isArray(parsed.entries))workspace={entries:parsed.entries,readNoticeIds:Array.isArray(parsed.readNoticeIds)?parsed.readNoticeIds:[]};} catch {}
-  return {id:row.id,email:row.email,name:row.name,faculty:row.faculty,department:row.department,level:row.level,university:row.university,entries:workspace.entries,readNoticeIds:workspace.readNoticeIds};
+  return {id:row.id,email:row.email,name:row.name,faculty:row.faculty,department:row.department,level:row.level,university:row.university,roles:row.roles||[],entries:workspace.entries,readNoticeIds:workspace.readNoticeIds};
 }
+async function rolesFor(env:Env,userId:string,universityId:string) {
+  const rows=await env.DB.prepare("SELECT role FROM user_roles WHERE user_id=? AND (university_id=? OR (role='platform_admin' AND university_id IS NULL))").bind(userId,universityId).all<{role:string}>();
+  return rows.results.map(row=>row.role);
+}
+function hasRole(user:UserRow,roles:string[]) {return (user.roles||[]).some(role=>roles.includes(role))}
 async function currentUser(request:Request,env:Env) {
   const token=cookieValue(request,'waymark_session');
   if(!token||token.length>128)return null;
-  return env.DB.prepare("SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM sessions s JOIN users u ON u.id=s.user_id JOIN universities v ON v.id=u.university_id WHERE s.token_hash=? AND s.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND u.status='active' AND u.verification_status='verified'")
+  const user=await env.DB.prepare("SELECT u.id,u.email,u.name,u.faculty,u.department,u.level,u.university_id,v.name AS university,u.workspace_data FROM sessions s JOIN users u ON u.id=s.user_id JOIN universities v ON v.id=u.university_id WHERE s.token_hash=? AND s.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND u.status='active' AND u.verification_status='verified'")
     .bind(await sha256(token)).first<UserRow>();
+  return user?{...user,roles:await rolesFor(env,user.id,user.university_id)}:null;
 }
 function validOrigin(request:Request,url:URL) {
   const origin=request.headers.get('Origin');
@@ -225,6 +231,7 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
     const token=base64url(crypto.getRandomValues(new Uint8Array(32)));
     await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days'))")
       .bind(crypto.randomUUID(),row.id,await sha256(token)).run();
+    row.roles=await rolesFor(env,row.id,row.university_id);
     return json({user:safeUser(row)},200,{'Set-Cookie':cookie(token,sessionDays*86400)});
   }
   if(url.pathname==='/api/auth/logout'&&request.method==='POST') {
@@ -235,6 +242,108 @@ async function routeApi(request:Request,env:Env,url:URL):Promise<Response> {
   const user=await currentUser(request,env);
   if(!user)return json({error:'Sign in required.'},401);
   if(url.pathname==='/api/me'&&request.method==='GET')return json({user:safeUser(user)});
+  if(url.pathname==='/api/admin/verification'&&request.method==='GET') {
+    if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
+    const platform=hasRole(user,['platform_admin']);
+    const rows=await env.DB.prepare("SELECT r.id AS request_id,u.id AS user_id,u.name,u.email,u.faculty,u.department,u.level,v.name AS university,u.security_question_passed_at,r.submitted_at,r.reason FROM manual_verification_requests r JOIN users u ON u.id=r.user_id JOIN universities v ON v.id=r.university_id WHERE r.status='pending' AND (?=1 OR r.university_id=?) ORDER BY r.submitted_at LIMIT 200").bind(platform?1:0,user.university_id).all<Record<string,unknown>>();
+    return json({items:rows.results});
+  }
+  const verificationMatch=url.pathname.match(/^\/api\/admin\/verification\/([\w-]+)$/);
+  if(verificationMatch&&request.method==='PATCH') {
+    if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const status=text(body.status,20,true),note=text(body.note,500,true);if((status!=='approved'&&status!=='rejected')||!note)return json({error:'Choose approval or rejection and provide a short note.'},400);
+    if(status==='approved'&&body.identityConfirmed!==true)return json({error:'Confirm that student identity was checked through a trusted channel.'},400);
+    const platform=hasRole(user,['platform_admin']);
+    const requestRow=await env.DB.prepare("SELECT user_id,university_id FROM manual_verification_requests WHERE id=? AND status='pending' AND (?=1 OR university_id=?)").bind(verificationMatch[1],platform?1:0,user.university_id).first<{user_id:string;university_id:string}>();
+    if(!requestRow)return json({error:'Pending verification request not found.'},404);
+    if(status==='approved') {
+      const result=await env.DB.prepare("UPDATE users SET verification_status='verified',verified_by=?,verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),verification_note=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND verification_status='pending' AND security_question_passed_at<>''").bind(user.id,note,requestRow.user_id).run();
+      if(!result.meta.changes)return json({error:'The private phrase check must pass before account approval.'},409);
+    } else {
+      await env.DB.prepare("UPDATE users SET verification_status='rejected',verified_by=?,verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),verification_note=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND verification_status='pending'").bind(user.id,note,requestRow.user_id).run();
+    }
+    await env.DB.batch([
+      env.DB.prepare("UPDATE manual_verification_requests SET status=?,reviewed_by=?,reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),review_note=? WHERE id=? AND status='pending'").bind(status,user.id,note,verificationMatch[1]),
+      env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),requestRow.university_id,user.id,'student_verification_'+status,'verification_request',verificationMatch[1],JSON.stringify({userId:requestRow.user_id,note}))
+    ]);
+    return json({ok:true,status});
+  }
+  if(url.pathname==='/api/admin/reports'&&request.method==='GET') {
+    if(!hasRole(user,['platform_admin','university_admin','moderator']))return json({error:'Moderator permission required.'},403);
+    const platform=hasRole(user,['platform_admin']);
+    const rows=await env.DB.prepare("SELECT r.id,r.target_type,r.target_id,r.reason,r.status,r.created_at,u.name AS reporter,v.name AS university,COALESCE(p.content,c.content,'') AS target_content FROM content_reports r JOIN users u ON u.id=r.reporter_id JOIN universities v ON v.id=r.university_id LEFT JOIN community_posts p ON r.target_type='post' AND p.id=r.target_id LEFT JOIN community_comments c ON r.target_type='comment' AND c.id=r.target_id WHERE r.status IN ('open','reviewing') AND (?=1 OR r.university_id=?) ORDER BY r.created_at LIMIT 200").bind(platform?1:0,user.university_id).all<Record<string,unknown>>();
+    return json({items:rows.results});
+  }
+  const reportMatch=url.pathname.match(/^\/api\/admin\/reports\/([\w-]+)$/);
+  if(reportMatch&&request.method==='PATCH') {
+    if(!hasRole(user,['platform_admin','university_admin','moderator']))return json({error:'Moderator permission required.'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const status=text(body.status,20,true),note=text(body.note,500,true);if((status!=='resolved'&&status!=='dismissed')||!note)return json({error:'Choose resolved or dismissed and provide a short note.'},400);
+    const platform=hasRole(user,['platform_admin']);
+    const report=await env.DB.prepare('SELECT target_type,target_id,university_id FROM content_reports WHERE id=? AND status IN (\'open\',\'reviewing\') AND (?=1 OR university_id=?)').bind(reportMatch[1],platform?1:0,user.university_id).first<{target_type:string;target_id:string;university_id:string}>();
+    if(!report)return json({error:'Open report not found.'},404);
+    const targetStatus=body.targetStatus==='hidden'||body.targetStatus==='removed'?body.targetStatus:'';
+    if(targetStatus&&status!=='resolved')return json({error:'Content can be hidden or removed only while resolving its report.'},400);
+    if(targetStatus&&report.target_type==='post')await env.DB.prepare("UPDATE community_posts SET status=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND community_id IN (SELECT id FROM communities WHERE university_id=?)").bind(targetStatus,report.target_id,report.university_id).run();
+    if(targetStatus&&report.target_type==='comment')await env.DB.prepare("UPDATE community_comments SET status=? WHERE id=? AND post_id IN (SELECT p.id FROM community_posts p JOIN communities c ON c.id=p.community_id WHERE c.university_id=?)").bind(targetStatus,report.target_id,report.university_id).run();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE content_reports SET status=?,reviewed_by=?,reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?").bind(status,user.id,reportMatch[1]),
+      env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),report.university_id,user.id,'content_report_'+status,report.target_type,report.target_id,JSON.stringify({note,targetStatus}))
+    ]);
+    return json({ok:true,status,targetStatus});
+  }
+  if(url.pathname==='/api/admin/universities'&&request.method==='POST') {
+    if(!hasRole(user,['platform_admin']))return json({error:'Platform administrator permission required.'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const name=text(body.name,160,true),slug=text(body.slug,80,true)?.toLowerCase();
+    if(!name||!slug||!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug))return json({error:'Enter a university name and a lowercase URL-safe slug.'},400);
+    const id=crypto.randomUUID();
+    try{await env.DB.prepare('INSERT INTO universities(id,name,slug) VALUES(?,?,?)').bind(id,name,slug).run()}catch{return json({error:'That university name or slug is already in use.'},409)}
+    await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,NULL,?,?,?,?,?)').bind(crypto.randomUUID(),user.id,'university_provisioned','university',id,JSON.stringify({name,slug})).run();
+    return json({id,name,slug},201);
+  }
+  if(url.pathname==='/api/admin/roles'&&request.method==='POST') {
+    const platform=hasRole(user,['platform_admin']),universityAdmin=hasRole(user,['university_admin']);
+    if(!platform&&!universityAdmin)return json({error:'Administrator permission required.'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const email=text(body.email,254,true)?.toLowerCase(),role=text(body.role,40,true),universityName=platform?text(body.university,160,true):user.university;
+    if(!email||!universityName||role!=='moderator'&&!(platform&&role==='university_admin'))return json({error:'Choose a verified account, university, and allowed role.'},400);
+    const tenant=await env.DB.prepare('SELECT id FROM universities WHERE name=?').bind(universityName).first<{id:string}>();if(!tenant)return json({error:'University tenant not found.'},404);
+    if(!platform&&tenant.id!==user.university_id)return json({error:'You can manage operators only for your own university.'},403);
+    const target=await env.DB.prepare("SELECT id FROM users WHERE email=? AND university_id=? AND status='active' AND verification_status='verified'").bind(email,tenant.id).first<{id:string}>();if(!target)return json({error:'Verified account not found in this university.'},404);
+    await env.DB.prepare('INSERT INTO user_roles(user_id,university_id,role,granted_by) VALUES(?,?,?,?) ON CONFLICT(user_id,university_id,role) DO NOTHING').bind(target.id,tenant.id,role,user.id).run();
+    await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),tenant.id,user.id,'operator_role_granted','user',target.id,JSON.stringify({role})).run();
+    return json({ok:true,role});
+  }
+  if(url.pathname==='/api/admin/catalog'&&request.method==='GET') {
+    if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
+    const platform=hasRole(user,['platform_admin']);
+    const rows=await env.DB.prepare("SELECT id,university,area,title,detail,source,verification,updated_at FROM catalog WHERE status='Pending' AND (?=1 OR university=?) ORDER BY updated_at LIMIT 200").bind(platform?1:0,user.university).all<CatalogRecord>();
+    return json({items:rows.results});
+  }
+  if(url.pathname==='/api/admin/catalog'&&request.method==='POST') {
+    if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const platform=hasRole(user,['platform_admin']),university=platform?text(body.university,160,true):user.university,area=text(body.area,40,true),title=text(body.title,200,true),detail=text(body.detail,8000),source=text(body.source,2000,true);
+    if(!university||!area||!areas.has(area as Area)||!title||detail===null||!source||!/^https:\/\//i.test(source))return json({error:'Choose a university, valid catalog area, title, details, and an HTTPS source.'},400);
+    const exists=await env.DB.prepare('SELECT 1 AS ok FROM universities WHERE name=?').bind(university).first<{ok:number}>();if(!exists)return json({error:'University tenant not found.'},404);
+    const id=crypto.randomUUID();await env.DB.prepare("INSERT INTO catalog(id,university,area,title,detail,source,status,verification,submitted_by,publisher_type) VALUES(?,?,?,?,?,?,'Pending','Unverified',?,'institution')").bind(id,university,area,title,detail,source,user.id).run();
+    return json({id,status:'Pending'},201);
+  }
+  const catalogReviewMatch=url.pathname.match(/^\/api\/admin\/catalog\/([\w-]+)$/);
+  if(catalogReviewMatch&&request.method==='PATCH') {
+    if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
+    let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
+    const platform=hasRole(user,['platform_admin']);const row=await env.DB.prepare("SELECT id,university,source FROM catalog WHERE id=? AND status='Pending' AND (?=1 OR university=?)").bind(catalogReviewMatch[1],platform?1:0,user.university).first<{id:string;university:string;source:string}>();
+    if(!row)return json({error:'Pending catalog item not found.'},404);
+    if(body.status==='Published'&&!/^https:\/\//i.test(row.source))return json({error:'Only items with an HTTPS source can be published.'},409);
+    if(body.status!=='Published'&&body.status!=='Rejected')return json({error:'Choose Published or Rejected.'},400);
+    const status=body.status,verification=status==='Published'?'Verified':'Unverified';
+    await env.DB.prepare("UPDATE catalog SET status=?,verification=?,reviewed_by=?,reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status='Pending'").bind(status,verification,user.id,row.id).run();
+    await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,(SELECT id FROM universities WHERE name=?),?,?,?,?,?)').bind(crypto.randomUUID(),row.university,user.id,'catalog_'+status.toLowerCase(),'catalog',row.id,JSON.stringify({source:row.source})).run();
+    return json({ok:true,status});
+  }
   if(url.pathname==='/api/auth/password/change'&&request.method==='POST') {
     let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
     const currentPassword=typeof body.currentPassword==='string'?body.currentPassword:'',newPassword=typeof body.newPassword==='string'?body.newPassword:'',turnstileToken=text(body.turnstileToken,2048,true);
