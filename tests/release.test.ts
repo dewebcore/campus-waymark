@@ -13,7 +13,7 @@ let passwordStored='';
 // In-memory only. All outbound fetches are stubbed; an unexpected one fails the test.
 async function setup(extra:Record<string,string>={}) {
   const db=new DatabaseSync(':memory:');
-  for(const file of ['0001_catalog.sql','0002_catalog_details.sql','0003_accounts_workspace.sql','0004_communities_moderation.sql','0005_manual_verification.sql','0006_recovery_payments_bootstrap.sql','0007_university_maps.sql'])db.exec(migration(file));
+  for(const file of ['0001_catalog.sql','0002_catalog_details.sql','0003_accounts_workspace.sql','0004_communities_moderation.sql','0005_manual_verification.sql','0006_recovery_payments_bootstrap.sql','0007_workspace_revision.sql'])db.exec(migration(file));
   db.exec("INSERT INTO universities(id,name,slug) VALUES('other','Other University','other')");
   passwordStored||=await makePassword(password);
   const addUser=(id:string,university='oau',role?:string,status='verified')=>{
@@ -28,11 +28,18 @@ async function setup(extra:Record<string,string>={}) {
     },
     TURNSTILE_SECRET_KEY:'test-turnstile',...extra
   };
-  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[]};
+  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[],turnstileDown:false,hostname:'campus-waymark.pages.dev',used:new Set<string>()};
   const original=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
     const url=String(input),body=init?.body?JSON.parse(String(init.body)):{};
-    if(url.includes('siteverify'))return Response.json({success:true,action:body.response,hostname:'campus-waymark.pages.dev'});
+    if(url.includes('siteverify')) {
+      const token=String(body.response);
+      if(provider.turnstileDown)return new Response('unavailable',{status:500});
+      if(token.startsWith('expired'))return Response.json({success:false,'error-codes':['timeout-or-duplicate']});
+      // Single use tokens: the second redemption is refused, as Cloudflare does.
+      if(token.startsWith('once-')){if(provider.used.has(token))return Response.json({success:false,'error-codes':['timeout-or-duplicate']});provider.used.add(token)}
+      return Response.json({success:true,action:token.replace(/^once-/,''),hostname:provider.hostname});
+    }
     if(url==='https://relay.test/send'){provider.mail.push(body);return Response.json({})}
     if(provider.down)throw new Error('network');
     if(url==='https://api.paystack.co/transaction/initialize')return Response.json({status:true,data:{authorization_url:'https://checkout.paystack.com/x'}});
@@ -108,23 +115,97 @@ test('email recovery is closed without a relay and only mails verified addresses
   }finally{t.close()}
 });
 
-test('owner claim needs the secret, works once, and cannot be taken by email alone',async()=>{
+test('owner claim needs the secret and an already verified account, and works once',async()=>{
   const secret='test-only-bootstrap-value-000000000000';
   const claim=(t:Awaited<ReturnType<typeof setup>>,id:string,value=secret)=>t.send('/api/bootstrap/claim',{secret:value,email:id+'@example.test',password,turnstileToken:'owner-claim'});
   const none=await setup();
-  try{none.addUser('owner','oau',undefined,'pending');assert.equal((await claim(none,'owner')).status,403)}finally{none.close()}
-  const strict=await setup({OWNER_BOOTSTRAP_SECRET:secret});
-  try{strict.addUser('owner','oau',undefined,'pending');assert.equal((await claim(strict,'owner')).status,403,'pending needs explicit policy')}finally{strict.close()}
-  const t=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_BOOTSTRAP_ALLOW_PENDING:'true'});
+  try{none.addUser('owner');assert.equal((await claim(none,'owner')).status,403)}finally{none.close()}
+  // The old pending account policy flag must have no effect any more.
+  const pending=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_BOOTSTRAP_ALLOW_PENDING:'true'});
   try{
-    t.addUser('owner','oau',undefined,'pending');t.addUser('intruder','oau',undefined,'pending');
+    pending.addUser('owner','oau',undefined,'pending');
+    assert.equal((await claim(pending,'owner')).status,403,'secret alone is not identity');
+    assert.equal(pending.count("SELECT COUNT(*) n FROM user_roles WHERE role='platform_admin'"),0);
+    assert.equal(pending.count("SELECT COUNT(*) n FROM users WHERE verification_status='verified'"),0);
+  }finally{pending.close()}
+  const t=await setup({OWNER_BOOTSTRAP_SECRET:secret});
+  try{
+    t.addUser('owner');t.addUser('intruder');
     assert.equal((await claim(t,'intruder','wrong-value-wrong-value-wrong-value-00')).status,403);
+    assert.equal((await t.send('/api/bootstrap/claim',{secret,email:'owner@example.test',password:'not the password',turnstileToken:'owner-claim'})).status,403);
+    assert.equal((await t.send('/api/bootstrap/claim',{secret,email:'owner@example.test',password,turnstileToken:'login'})).status,403,'wrong Turnstile action');
     assert.equal((await claim(t,'owner')).status,200);
     assert.equal((await claim(t,'owner')).status,403);
     assert.equal((await claim(t,'intruder')).status,403);
     assert.equal(t.count("SELECT COUNT(*) n FROM user_roles WHERE role='platform_admin'"),1);
-    assert.equal((await t.login('owner')).status,200);
-    assert.equal((await t.login('intruder')).status,403);
+    assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='owner_bootstrapped'"),1);
+  }finally{t.close()}
+});
+
+test('Turnstile: expired, reused, wrong action, wrong hostname and outages are refused',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('student');
+    const login=(token:string,pass=password)=>t.send('/api/auth/login',{email:'student@example.test',password:pass,turnstileToken:token});
+    assert.equal((await login('expired-token')).status,403);
+    assert.equal((await login('register')).status,403,'token minted for another action');
+    assert.equal((await login('once-login')).status,200);
+    assert.equal((await login('once-login')).status,403,'reused token');
+    t.provider.hostname='attacker.example';
+    assert.equal((await login('login')).status,403,'hostname not served by this app');
+    t.provider.hostname='dewebcore.github.io';
+    assert.equal((await login('login')).status,200,'GitHub Pages hostname is supported');
+    t.provider.hostname='campus-waymark.pages.dev';
+    t.provider.turnstileDown=true;
+    assert.equal((await login('login')).status,503,'fails closed, not open');
+    t.provider.turnstileDown=false;
+    assert.equal((await t.send('/api/auth/login',{email:'student@example.test',password})).status,400,'token is mandatory');
+  }finally{t.close()}
+  const unset=await setup({TURNSTILE_SECRET_KEY:''});
+  try{unset.addUser('student');assert.equal((await unset.send('/api/auth/login',{email:'student@example.test',password,turnstileToken:'login'})).status,503)}finally{unset.close()}
+});
+
+test('workspace sync keeps the newer copy when another device saved first',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('student');const cookie=(await t.login('student')).cookie;
+    const me=await (await t.send('/api/me',undefined,cookie)).json() as {user:{workspaceRev:number}};
+    const entry=(id:string)=>({id,area:'academic',title:id,detail:'',date:'',category:'Lecture',status:'Open',amount:0,source:''});
+    const put=(baseRev:unknown,entries:unknown[])=>t.send('/api/workspace',{profile:{name:'Student',faculty:'',department:'',level:''},entries,readNoticeIds:[],baseRev},cookie,{},'PUT');
+    const first=await put(me.user.workspaceRev,[entry('a')]);
+    assert.equal(first.status,200);
+    const stale=await put(me.user.workspaceRev,[entry('b')]);
+    assert.equal(stale.status,409);
+    const body=await stale.json() as {conflict:boolean;entries:{id:string}[];workspaceRev:number};
+    assert.ok(body.conflict);assert.deepEqual(body.entries.map(e=>e.id),['a']);
+    assert.equal((await put(body.workspaceRev,[entry('a'),entry('b')])).status,200);
+    assert.equal((await put(undefined,[entry('c')])).status,400,'revision is mandatory');
+    assert.equal(((await (await t.send('/api/me',undefined,cookie)).json()) as {user:{entries:unknown[]}}).user.entries.length,2);
+  }finally{t.close()}
+});
+
+test('communities stay inside one university and hidden posts accept nothing',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('student');t.addUser('mod','oau','moderator');t.addUser('foreign','other');t.addUser('foreignmod','other','moderator');
+    const cookie=(await t.login('student')).cookie,foreign=(await t.login('foreign')).cookie,mod=(await t.login('mod')).cookie;
+    const made=await (await t.send('/api/communities',{area:'course',title:'CSC 101',courseCode:'CSC101',description:''},cookie)).json() as {id:string};
+    const list=async(c:string)=>(await (await t.send('/api/communities',undefined,c)).json() as {items:{id:string;joined:number}[]}).items;
+    assert.equal((await list(cookie))[0].joined,1,'creator is a member');
+    assert.equal((await list(foreign)).length,0,'other tenant sees nothing');
+    assert.equal((await t.send('/api/communities/'+made.id+'/join',{},foreign)).status,404);
+    assert.equal((await t.send('/api/communities/'+made.id+'/posts',{content:'hi'},foreign)).status,404);
+    assert.equal((await t.send('/api/communities/'+made.id+'/posts',undefined,foreign)).status,404);
+    assert.equal((await t.send('/api/communities/'+made.id+'/posts',{content:'hello'},(await t.login('mod')).cookie)).status,403,'must join first');
+    const post=await (await t.send('/api/communities/'+made.id+'/posts',{content:'hello'},cookie)).json() as {id:string};
+    assert.equal((await t.send('/api/posts/'+post.id+'/comments',{content:'x'},foreign)).status,404);
+    assert.equal((await t.send('/api/posts/'+post.id+'/moderate',{status:'hidden'},(await t.login('foreignmod')).cookie,{},'PATCH')).status,404,'other tenant moderator');
+    assert.equal((await t.send('/api/posts/'+post.id+'/moderate',{status:'hidden'},cookie,{},'PATCH')).status,403,'plain student');
+    assert.equal((await t.send('/api/posts/'+post.id+'/moderate',{status:'hidden'},mod,{},'PATCH')).status,200);
+    await t.send('/api/communities/'+made.id+'/join',{},mod);
+    assert.equal((await t.send('/api/posts/'+post.id+'/comments',{content:'late'},cookie)).status,404,'no comments on hidden posts');
+    assert.equal((await t.send('/api/posts/'+post.id+'/report',{reason:'x'},cookie)).status,404);
+    assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='community_post_moderated'"),1);
   }finally{t.close()}
 });
 
@@ -204,5 +285,16 @@ test('cancel is provisional, legacy signature works without a signing secret, in
     const body=JSON.stringify({event:'charge.success',data:{id:2,reference}});
     assert.equal((await t.send('/api/payments/webhook/paystack',body,'',{'X-Paystack-Signature':createHmac('sha512','sk_test_unit').update(body).digest('hex')})).status,200);
     assert.equal((t.db.prepare('SELECT status FROM payment_records WHERE reference=?').get(reference) as {status:string}).status,'verified');
+  }finally{t.close()}
+});
+
+test('an item that names an unconfigured provider is never offered or started',async()=>{
+  const t=await setup({PAYSTACK_SECRET_KEY:'sk_test_unit',PAYMENT_ITEMS:JSON.stringify([{id:'r',universityId:'oau',label:'Remita item',amountMinor:5000,currency:'NGN',provider:'remita'}])});
+  try{
+    t.addUser('student');const cookie=(await t.login('student')).cookie;
+    const view=await (await t.send('/api/payments',undefined,cookie)).json() as {enabled:boolean;items:unknown[]};
+    assert.equal(view.enabled,false);assert.equal(view.items.length,0);
+    assert.equal((await t.send('/api/payments',{itemId:'r'},cookie)).status,503);
+    assert.equal(t.count('SELECT COUNT(*) n FROM payment_records'),0);
   }finally{t.close()}
 });
