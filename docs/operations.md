@@ -18,7 +18,7 @@ Before remote migration:
 4. Apply only pending additive migrations. Do not reset, recreate or rename the database or binding.
 5. Verify the schema, then deploy the Worker and assets.
 
-Registration now requires a valid Turnstile token, stores the account as pending, and creates a manual review request. Login and password changes require fresh Turnstile tokens verified by the Worker using the Cloudflare `TURNSTILE_SECRET_KEY`. Verification checks bind the returned hostname to the request's allowlisted frontend origin and require the expected action. The existing secret stays in Cloudflare and must never be added to Wrangler vars or source control. The account API uses PBKDF2 password and private-phrase hashes, hashed session tokens, seven-day Secure HttpOnly SameSite=None Partitioned cookies, input bounds, origin checks and database-backed attempt throttles. These controls have not had an independent security review.
+Registration now requires a valid Turnstile token, stores the account as pending, and creates a manual review request. Registration, recovery and the owner claim require fresh Turnstile tokens, and sign in does once the Worker has seen repeated failures (see Turnstile). Tokens are verified by the Worker using the Cloudflare `TURNSTILE_SECRET_KEY`. Verification checks bind the returned hostname to the request's allowlisted frontend origin and require the expected action. The existing secret stays in Cloudflare and must never be added to Wrangler vars or source control. The account API uses PBKDF2 password and private-phrase hashes, hashed session tokens, seven-day Secure HttpOnly SameSite=None Partitioned cookies, input bounds, origin checks and database-backed attempt throttles. These controls have not had an independent security review.
 
 ## Manual account review without email or a custom domain
 
@@ -26,7 +26,7 @@ Turnstile uses the existing site key and secret. The frontend runs at `campus-wa
 
 New registrations remain pending until an operator checks the student through an in-person or otherwise trusted channel. The user can submit their private verification phrase through the Turnstile-protected manual check screen. The Worker stores only a salted PBKDF2 hash and a timestamp indicating that the phrase check passed. The phrase does not activate an account or reset a password by itself.
 
-In Cloudflare Dashboard, open **Workers & Pages → D1 → campus-waymark → Console**. To review pending requests:
+In Cloudflare Dashboard, open **Workers & Pages → D1 → campus-waymark-db → Console**. To review pending requests:
 
 ```sql
 SELECT r.id AS request_id, u.id AS user_id, u.email, u.name,
@@ -65,12 +65,25 @@ To reject a request, set `users.verification_status` to `rejected` and the reque
 
 ## Release order
 
-1. Take a D1 recovery point (note the current Time Travel bookmark: `npx wrangler d1 time-travel info campus-waymark --config worker/wrangler.jsonc`).
-2. `npx wrangler d1 migrations apply campus-waymark --remote --config worker/wrangler.jsonc`. With the baselined ledger only `0006_recovery_payments_bootstrap.sql` and `0007_workspace_revision.sql` should be listed. Stop if anything else is.
-3. `npm ci && npm test && npm run build && npx wrangler deploy --config worker/wrangler.jsonc`.
+1. Take a D1 recovery point: `npx wrangler d1 time-travel info campus-waymark-db --config worker/wrangler.jsonc`.
+2. `npx wrangler d1 migrations apply campus-waymark-db --remote --config worker/wrangler.jsonc`. Read the list it prints. It should name only migrations you have not applied (the newest is `0008_owner_rotation_entitlements.sql`; there are two files numbered `0007`, both additive). Stop if it lists anything you did not expect.
+3. `npm ci && npm run verify`, then deploy (see Worker deployment below).
 4. Push `main` for the two frontend workflows.
 
-The migration is additive. Migrate before deploying: password change and recovery need the new table.
+Every migration is additive. Migrate before deploying the Worker that needs it.
+
+## Worker deployment
+
+The Worker exists in two forms that are always generated from each other's source:
+
+| File | What it is | Use it for |
+| --- | --- | --- |
+| `worker/index.ts` | Maintained TypeScript source (imports `shared.ts`, `payments.ts` and others) | `npx wrangler deploy --config worker/wrangler.jsonc` (default, `main` is `index.ts`) and all development |
+| `worker/index.js` | Generated, single self contained ES module with no imports | Dashboard upload or Quick Edit, or `wrangler deploy` with `"main": "index.js"` |
+
+Regenerate with `npm run build:worker`. `npm run check:worker` and the test suite fail if `index.js` is out of date, and `npm run test:js` runs the release tests against `index.js` itself. Do not edit `index.js` by hand.
+
+The Worker also needs the D1 binding `DB`, the assets binding `ASSETS` (the `dist` folder, built by `npm run build`) and the vars and secrets listed in this document. Pasting `index.js` into the dashboard alone does not create bindings or serve the web app: set the bindings in the Worker's settings, and deploy `dist` through Pages or `wrangler deploy`. `run_worker_first` for `/api/*` is part of the assets configuration in `wrangler.jsonc`.
 
 ## Account recovery
 
@@ -87,18 +100,36 @@ Optional email route: set `EMAIL_RELAY_URL` (HTTPS) and `EMAIL_RELAY_TOKEN` as W
 
 Break glass (the only platform administrator is locked out): run `node scripts/create-temporary-password.mjs` on a trusted computer, then in the D1 Console set `users.password_hash` to the printed hash for that exact user ID, delete that user's rows from `sessions` and `recovery_tokens`, and record why.
 
-## First platform owner (one time)
+## Platform owner provisioning
 
-No account becomes an administrator because of its email address, and holding the secret is not enough on its own: the account must already be verified.
+There is no way to become owner through registration. The server grants the role itself, only when all of these hold:
 
-1. Register your account in the app. It stays pending.
-2. Verify yourself once as the Cloudflare account holder. This is the trusted step, because no administrator exists yet to approve you:
-   `npx wrangler d1 execute campus-waymark --remote --config worker/wrangler.jsonc --command "UPDATE users SET verification_status='verified',verified_by='operator',verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE email='YOUR_EMAIL' AND status='active'"`
-3. Create a random value of at least 32 characters (`openssl rand -base64 32`), then `npx wrangler secret put OWNER_BOOTSTRAP_SECRET --config worker/wrangler.jsonc` and paste it at the prompt. Do not save it anywhere else.
-4. Open `https://campus-waymark.pages.dev/#owner-claim` and enter your email, password and the secret.
-5. Sign in, then `npx wrangler secret delete OWNER_BOOTSTRAP_SECRET --config worker/wrangler.jsonc`.
+* `OWNER_EMAIL` (Cloudflare secret) names the one authorised address, and the request uses that address.
+* `OWNER_BOOTSTRAP_SECRET` (Cloudflare secret, at least 32 characters) is presented and matches.
+* That exact secret has never been used before. Only its hash is remembered, so it cannot be replayed.
+* No other platform administrator exists.
 
-The claim is one row in `owner_claim`, and is refused once any platform administrator exists. Every refusal returns the same message. Pending accounts are always refused. The old `OWNER_BOOTSTRAP_ALLOW_PENDING` setting no longer exists.
+**First setup**
+
+1. Choose the address you can read, then run:
+   `npx wrangler secret put OWNER_EMAIL --config worker/wrangler.jsonc`
+2. Generate a secret with `openssl rand -base64 32`, then run:
+   `npx wrangler secret put OWNER_BOOTSTRAP_SECRET --config worker/wrangler.jsonc`
+   (or Dashboard → the Worker → Settings → Variables and Secrets → add both as Secrets). Do not save the value in a file or chat.
+3. Open `https://campus-waymark.pages.dev/#owner-claim`, enter the owner email, choose an owner password (12 or more characters) and paste the secret.
+4. Sign in with that email and password. Then delete `OWNER_BOOTSTRAP_SECRET` (`npx wrangler secret delete OWNER_BOOTSTRAP_SECRET --config worker/wrangler.jsonc`).
+
+The claim creates the account if it does not exist, or takes over a pre registered one (the holder of the secret outranks whoever registered the address), marks it verified and sets the password you chose. It is recorded in the audit log as `owner_bootstrapped`.
+
+**Later owner sign in** is ordinary sign in with that email and password. Owners can create universities, assign university administrators and moderators, and issue recovery codes.
+
+**Recovering ownership (password lost, or access suspected stolen)**
+
+1. Create a new secret and set it as `OWNER_BOOTSTRAP_SECRET` (same commands as above).
+2. Repeat step 3 with the owner email and a new password. A new secret is accepted once, only for the recorded owner; it replaces the password, signs out every session, revokes recovery codes and writes `owner_recovered` to the audit log.
+3. Delete the secret again.
+
+Every refusal returns the same message, so the endpoint reveals nothing about which condition failed. Attempts are rate limited and need a Turnstile token. Because this is not a verified email loop (no mail provider is configured), the Cloudflare secrets are what proves ownership: keep access to the Cloudflare account protected with two factor authentication.
 
 ## Payments (Paystack)
 
@@ -138,7 +169,34 @@ Planner data is saved on the device first, then sent to the account with a revis
 
 ## Turnstile
 
-Every public or sensitive form needs a fresh token. The Worker verifies it with Cloudflare each time, requires the matching action (`login`, `register`, `manual-check`, `password-change`, `recover`, `owner-claim`), and accepts only the hostnames `campus-waymark.pages.dev` and `dewebcore.github.io` (plus the Worker host). Expired, reused or wrong action tokens are refused with 403. If Cloudflare cannot be reached or the secret is missing, the Worker answers 503 and never lets the request through. In the widget settings, keep exactly those hostnames allowed.
+Where a challenge is asked for:
+
+| Journey | Challenge |
+| --- | --- |
+| Browsing, navigation, all signed in features | Never |
+| Sign in | Only after 3 failed attempts for that account, or 10 from one address, within 15 minutes. The server answers 428 and the form then shows one widget |
+| Registration, manual verification check | Always, one widget |
+| Account recovery (code or email link), owner claim | Always, one widget at a time |
+| Password change | None: it needs the current password and a session, and is rate limited |
+
+The Worker verifies each token with Cloudflare, requires the matching action (`login`, `register`, `manual-check`, `recover`, `owner-claim`), and accepts only the hostnames `campus-waymark.pages.dev` and `dewebcore.github.io` (plus the Worker host). Expired, reused or wrong action tokens get 403. If Cloudflare cannot be reached or `TURNSTILE_SECRET_KEY` is missing the Worker answers 503 and never lets the request through. The widget resets after every submission, refreshes itself when a token expires and offers a retry if its script fails to load. In the widget settings keep exactly those hostnames allowed.
+
+## Study assistant (Gemini) and plans
+
+The assistant is server side only. The browser never sees the key and never calls Google.
+
+Set these in Cloudflare (Settings → Variables and Secrets):
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Secret | Create it in Google AI Studio. Restrict it and set a spending cap in Google Cloud |
+| `GEMINI_MODEL` | Plain variable or secret | A model name that your key can use. There is deliberately no default, because Google retires names over time. Until both are set the assistant answers 503 and the app says it is not switched on |
+
+Behaviour: `POST /api/ai/ask` needs a session, is rate limited, reserves one request from the student's monthly allowance before calling Google, and gives it back if Google fails. Answers are grounded only in published and verified catalog entries for the student's own university; the system instruction forbids stating venues, deadlines, fees or policies that are not in those entries, and every answer is returned with a notice that it is AI guidance and not official information. Token counts per call go to `ai_usage_log` (no prompts or answers are stored). Check cost with:
+`npx wrangler d1 execute campus-waymark-db --remote --config worker/wrangler.jsonc --command "SELECT substr(created_at,1,7) month,model,COUNT(*) calls,SUM(input_tokens) input_tokens,SUM(output_tokens) output_tokens FROM ai_usage_log GROUP BY 1,2"`
+and multiply by Google's current price for your model. The app does not guess prices.
+
+Plans: `plans` holds limits only (free 20 requests a month, premium 300, editable in D1). A student is premium only while a verified payment's subscription is unexpired. To sell it, add to `PAYMENT_ITEMS` an item with a grant, for example `{"id":"premium-month","universityId":"oau","label":"Premium, 30 days","amountMinor":AMOUNT,"currency":"NGN","grant":{"plan":"premium","days":30}}` and decide the amount yourself. Renewal extends from the current expiry. A refunded or reversed payment cancels its subscription. Expiry is evaluated on every request, so no scheduled job is needed.
 
 ## Browser checks
 
