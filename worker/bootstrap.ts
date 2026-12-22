@@ -1,27 +1,49 @@
-import { checkPassword, json, now, rateAllowed, readBody, safeEqual, sha256, text, verifyTurnstile, type Env } from './shared.ts';
+import { json, makePassword, now, rateAllowed, readBody, safeEqual, sha256, text, verifyTurnstile, type Env } from './shared.ts';
 
-// One-time claim of the first platform owner. Every refusal looks the same.
+// Provision (or recover) the platform owner. Three things must all hold:
+//  1. OWNER_EMAIL, a Cloudflare secret, names the one authorised address.
+//  2. OWNER_BOOTSTRAP_SECRET, a Cloudflare secret, is presented and matches.
+//  3. That exact secret has not been consumed before. Consuming stores only its hash, so
+//     the same secret can never be reused, and rotating the secret re-opens a recovery.
+// The server decides the role. The client never names a role or a user.
 export async function claimOwner(request:Request,env:Env):Promise<Response> {
-  const refused=()=>json({error:'Owner claim was not accepted.'},403);
+  const refused=()=>json({error:'Owner setup was not accepted.'},403);
   let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
   if(!await rateAllowed(request,env,'owner-claim','',5))return json({error:'Too many attempts. Try again in 15 minutes.'},429);
-  const configured=env.OWNER_BOOTSTRAP_SECRET||'';
+  const configured=env.OWNER_BOOTSTRAP_SECRET||'',ownerEmail=(env.OWNER_EMAIL||'').trim().toLowerCase();
   const secret=text(body.secret,256,true),email=text(body.email,254,true)?.toLowerCase(),turnstileToken=text(body.turnstileToken,2048,true);
   const password=typeof body.password==='string'?body.password:'';
-  if(configured.length<32||!secret||!email||!password||password.length>128||!turnstileToken)return refused();
+  if(configured.length<32||!ownerEmail.includes('@')||!secret||!email||password.length<12||password.length>128||!turnstileToken)return refused();
+  if(!safeEqual(await sha256(email),await sha256(ownerEmail)))return refused();
   const challenge=await verifyTurnstile(request,env,turnstileToken,'owner-claim');
   if(!challenge.ok)return refused();
-  if(!safeEqual(await sha256(secret),await sha256(configured)))return refused();
-  const row=await env.DB.prepare("SELECT id,university_id,password_hash,verification_status FROM users WHERE email=? AND status='active'").bind(email).first<{id:string;university_id:string;password_hash:string;verification_status:string}>();
-  if(!row||!await checkPassword(password,row.password_hash))return refused();
-  // Holding the secret is not identity: the account must already have passed manual verification.
-  if(row.verification_status!=='verified')return refused();
-  const claim=crypto.randomUUID(),claimed='SELECT user_id FROM owner_claim WHERE claim_id=?';
+  const secretHash=await sha256(secret);
+  if(!safeEqual(secretHash,await sha256(configured)))return refused();
+  const claimRow=await env.DB.prepare('SELECT user_id,secret_hash FROM owner_claim WHERE id=1').first<{user_id:string;secret_hash:string}>();
+  if(claimRow&&claimRow.secret_hash===secretHash)return refused();
+  const existing=await env.DB.prepare('SELECT id,university_id FROM users WHERE email=?').bind(email).first<{id:string;university_id:string}>();
+  // Recovery is only for the recorded owner. A first claim may not displace some other administrator.
+  if(claimRow&&(!existing||existing.id!==claimRow.user_id))return refused();
+  if(!claimRow&&await env.DB.prepare("SELECT 1 AS ok FROM user_roles WHERE role='platform_admin' LIMIT 1").first())return refused();
+  let userId=existing?.id,universityId=existing?.university_id;
+  if(!userId) {
+    const university=await env.DB.prepare('SELECT id FROM universities ORDER BY created_at LIMIT 1').first<{id:string}>();
+    if(!university)return refused();
+    userId=crypto.randomUUID();universityId=university.id;
+    await env.DB.prepare("INSERT INTO users(id,email,password_hash,name,faculty,department,level,university_id,verification_status,security_question,security_answer_hash,verified_at,verified_by) VALUES(?,?,?,?,'','','',?,'verified','Owner account',?,"+now+",'owner-bootstrap')")
+      .bind(userId,email,await makePassword(password),text(body.name,100,true)||'Platform owner',university.id,await makePassword(crypto.randomUUID())).run();
+  }
+  const claim=crypto.randomUUID(),mine='SELECT user_id FROM owner_claim WHERE claim_id=?';
+  const action=claimRow?'owner_recovered':'owner_bootstrapped';
   const results=await env.DB.batch([
-    env.DB.prepare("INSERT OR IGNORE INTO owner_claim(id,user_id,claim_id) SELECT 1,?,? WHERE NOT EXISTS(SELECT 1 FROM user_roles WHERE role='platform_admin')").bind(row.id,claim),
-    env.DB.prepare("INSERT INTO user_roles(user_id,university_id,role,granted_by) SELECT user_id,NULL,'platform_admin',user_id FROM owner_claim WHERE claim_id=?").bind(claim),
-    env.DB.prepare("INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) SELECT ?,?,user_id,'owner_bootstrapped','user',user_id,'{}' FROM owner_claim WHERE claim_id=?").bind(crypto.randomUUID(),row.university_id,claim)
+    // Insert on first claim; on recovery update only the owner's own row and only for a new secret.
+    env.DB.prepare("INSERT INTO owner_claim(id,user_id,claim_id,secret_hash) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET claim_id=excluded.claim_id,secret_hash=excluded.secret_hash,claimed_at="+now+" WHERE owner_claim.user_id=excluded.user_id AND owner_claim.secret_hash<>excluded.secret_hash").bind(userId,claim,secretHash),
+    env.DB.prepare("UPDATE users SET password_hash=?,status='active',verification_status='verified',email_verified_at="+now+",updated_at="+now+" WHERE id IN ("+mine+")").bind(await makePassword(password),claim),
+    env.DB.prepare('DELETE FROM sessions WHERE user_id IN ('+mine+')').bind(claim),
+    env.DB.prepare("UPDATE recovery_tokens SET revoked_at="+now+" WHERE user_id IN ("+mine+") AND used_at='' AND revoked_at=''").bind(claim),
+    env.DB.prepare("INSERT INTO user_roles(user_id,university_id,role,granted_by) SELECT user_id,NULL,'platform_admin',user_id FROM owner_claim WHERE claim_id=? AND NOT EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=owner_claim.user_id AND r.role='platform_admin')").bind(claim),
+    env.DB.prepare("INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) SELECT ?,?,user_id,?,'user',user_id,'{}' FROM owner_claim WHERE claim_id=?").bind(crypto.randomUUID(),universityId,action,claim)
   ]);
   if(!results[0].meta.changes)return refused();
-  return json({ok:true,message:'Owner access granted. Sign in, then delete the bootstrap secret in Cloudflare.'});
+  return json({ok:true,message:'Owner access is ready. Sign in, then delete the bootstrap secret in Cloudflare.'});
 }

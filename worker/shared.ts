@@ -11,7 +11,7 @@ export interface Env {
   DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string;
   PAYSTACK_MODE?:string; PAYSTACK_SECRET_KEY?:string; PAYSTACK_WEBHOOK_SECRET?:string; PAYMENT_ITEMS?:string;
   EMAIL_RELAY_URL?:string; EMAIL_RELAY_TOKEN?:string;
-  OWNER_BOOTSTRAP_SECRET?:string;
+  OWNER_BOOTSTRAP_SECRET?:string; OWNER_EMAIL?:string; GEMINI_API_KEY?:string; GEMINI_MODEL?:string;
 }
 export type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string;workspace_rev?:number;roles?:string[]};
 // Cloudflare's production runtime rejects PBKDF2 above 100,000 iterations (local workerd does not).
@@ -70,6 +70,18 @@ export async function rateAllowed(request:Request,env:Env,scope:string,subject:s
   if(crypto.getRandomValues(new Uint8Array(1))[0]<6)await env.DB.prepare("DELETE FROM auth_attempts WHERE datetime(window_started_at,'+1 day')<datetime('now')").run();
   const row=await env.DB.prepare('SELECT attempts FROM auth_attempts WHERE attempt_key=?').bind(key).first<{attempts:number}>();
   return (row?.attempts||0)<=max;
+}
+// Risk signals: failed sign-ins are counted per address and per account so the challenge appears only when needed.
+async function failKey(request:Request,subject:string) {return sha256('fail|'+(request.headers.get('CF-Connecting-IP')||'unknown')+'|'+subject.toLowerCase())}
+export async function failureCount(request:Request,env:Env,subject:string) {
+  const row=await env.DB.prepare("SELECT attempts FROM auth_attempts WHERE attempt_key=? AND datetime(window_started_at,'+15 minutes')>datetime('now')").bind(await failKey(request,subject)).first<{attempts:number}>();
+  return row?.attempts||0;
+}
+export async function recordFailure(request:Request,env:Env,subject:string) {
+  await env.DB.prepare("INSERT INTO auth_attempts(attempt_key,attempts,window_started_at) VALUES(?,1,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(attempt_key) DO UPDATE SET attempts=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN 1 ELSE auth_attempts.attempts+1 END,window_started_at=CASE WHEN datetime(auth_attempts.window_started_at,'+15 minutes')<=datetime('now') THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE auth_attempts.window_started_at END").bind(await failKey(request,subject)).run();
+}
+export async function clearFailures(request:Request,env:Env,subject:string) {
+  await env.DB.prepare('DELETE FROM auth_attempts WHERE attempt_key=?').bind(await failKey(request,subject)).run();
 }
 const turnstileHosts=new Set(['dewebcore.github.io','campus-waymark.pages.dev']);
 export async function verifyTurnstile(request:Request,env:Env,token:string,action:string) {

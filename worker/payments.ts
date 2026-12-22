@@ -1,7 +1,8 @@
+import { cancelSubscription, grantSubscription } from './entitlements.ts';
 import { audit, hasRole, json, now, rateAllowed, readBody, readLimited, safeEqual, text, type Env, type UserRow } from './shared.ts';
 
 export type ProviderName='paystack'|'remita';
-export type PaymentItem={id:string;universityId:string;label:string;amountMinor:number;currency:string;provider?:ProviderName};
+export type PaymentItem={id:string;universityId:string;label:string;amountMinor:number;currency:string;provider?:ProviderName;grant?:{plan:string;days:number}};
 // Providers translate their own vocabulary into these four states.
 export type ProviderTransaction={status:'paid'|'failed'|'reversed'|'pending';reference:string;amountMinor:number;currency:string;modeMatches:boolean;providerId:string;email:string;userId:string;universityId:string};
 // Provider boundary. Remita is deliberately absent from providerFor(): it needs the official API
@@ -11,7 +12,7 @@ export interface PaymentProvider {
   initialize(input:{email:string;amountMinor:number;currency:string;reference:string;callbackUrl:string;cancelUrl:string;userId:string;universityId:string}):Promise<{checkoutUrl:string}>;
   verify(reference:string):Promise<ProviderTransaction>;
 }
-type PaymentRow={id:string;user_id:string;university_id:string;provider:ProviderName;reference:string;amount_minor:number;currency:string;purpose:string;status:string;created_at:string};
+type PaymentRow={id:string;user_id:string;university_id:string;provider:ProviderName;reference:string;amount_minor:number;currency:string;purpose:string;status:string;created_at:string;item_id:string};
 
 function paystackMode(env:Env) {return env.PAYSTACK_MODE==='live'?'live':'test'}
 // Fails closed unless the key matches the configured mode.
@@ -52,7 +53,7 @@ export function paymentItems(env:Env):PaymentItem[] {
     const items=JSON.parse(env.PAYMENT_ITEMS||'[]') as PaymentItem[];
     if(!Array.isArray(items))return [];
     return items.filter(i=>i&&typeof i.id==='string'&&/^[\w-]{1,64}$/.test(i.id)&&typeof i.universityId==='string'&&typeof i.label==='string'&&i.label.length>0&&i.label.length<=120&&
-      Number.isSafeInteger(i.amountMinor)&&i.amountMinor>0&&/^[A-Z]{3}$/.test(i.currency)&&(i.provider===undefined||i.provider==='paystack'||i.provider==='remita'));
+      Number.isSafeInteger(i.amountMinor)&&i.amountMinor>0&&/^[A-Z]{3}$/.test(i.currency)&&(i.provider===undefined||i.provider==='paystack'||i.provider==='remita')&&(i.grant===undefined||(i.grant.plan==='premium'&&Number.isInteger(i.grant.days)&&i.grant.days>0&&i.grant.days<=366)));
   }catch{return []}
 }
 function appUrls(request:Request) {
@@ -86,10 +87,16 @@ async function settle(env:Env,row:PaymentRow,provider:PaymentProvider) {
         .bind('payment:'+row.id+':'+status,row.university_id,'payment_'+status,row.id)
     ]);
   }
+  // Entitlements follow the verified record, never the browser. Both calls are idempotent.
+  if(status==='verified'||status==='refunded') {
+    const item=paymentItems(env).find(i=>i.id===row.item_id&&i.universityId===row.university_id);
+    if(status==='verified'&&item?.grant)await grantSubscription(env,row.id,row.user_id,item.grant.plan,item.grant.days);
+    if(status==='refunded')await cancelSubscription(env,row.id);
+  }
   return {status,mismatch:mismatch.length>0,providerStatus:tx.status};
 }
 const view=(row:PaymentRow)=>({reference:row.reference,purpose:row.purpose,amountMinor:row.amount_minor,currency:row.currency,status:row.status,createdAt:row.created_at});
-const columns='id,user_id,university_id,provider,reference,amount_minor,currency,purpose,status,created_at';
+const columns='id,user_id,university_id,provider,reference,amount_minor,currency,purpose,status,created_at,item_id';
 
 export async function paymentRoute(request:Request,env:Env,url:URL,user:UserRow):Promise<Response|null> {
   // Only items whose provider is actually configured are offered; anything else stays invisible.
@@ -114,8 +121,8 @@ export async function paymentRoute(request:Request,env:Env,url:URL,user:UserRow)
     if(!item)return json({error:'Choose an available payment item.'},400);
     if(!await rateAllowed(request,env,'payment-start',user.id,10))return json({error:'Too many payment attempts. Try again in 15 minutes.'},429);
     const id=crypto.randomUUID(),reference='cw-'+id,app=appUrls(request),chosen=providerFor(env,item.provider||'paystack')!;
-    await env.DB.prepare("INSERT INTO payment_records(id,user_id,university_id,provider,reference,amount_minor,currency,purpose) VALUES(?,?,?,?,?,?,?,?)")
-      .bind(id,user.id,user.university_id,item.provider||'paystack',reference,item.amountMinor,item.currency,item.label).run();
+    await env.DB.prepare("INSERT INTO payment_records(id,user_id,university_id,provider,reference,amount_minor,currency,purpose,item_id) VALUES(?,?,?,?,?,?,?,?,?)")
+      .bind(id,user.id,user.university_id,item.provider||'paystack',reference,item.amountMinor,item.currency,item.label,item.id).run();
     try {
       const {checkoutUrl}=await chosen.initialize({email:user.email,amountMinor:item.amountMinor,currency:item.currency,reference,callbackUrl:app+'?payment_return=1',cancelUrl:app+'?payment_cancel='+reference,userId:user.id,universityId:user.university_id});
       await audit(env,user.university_id,user.id,'payment_started','payment',id,{itemId:item.id}).run();

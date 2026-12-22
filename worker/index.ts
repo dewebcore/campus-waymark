@@ -1,8 +1,9 @@
 import type { CatalogRecord } from '../src/catalog';
-import { audit, base64url, checkPassword, hasRole, json, makePassword, now, rateAllowed, readBody, sha256, text, verifyTurnstile, type Env, type UserRow } from './shared.ts';
+import { clearFailures, failureCount, recordFailure, audit, base64url, checkPassword, hasRole, json, makePassword, now, rateAllowed, readBody, sha256, text, verifyTurnstile, type Env, type UserRow } from './shared.ts';
 import { claimOwner } from './bootstrap.ts';
 import { emailConfigured, recoveryAccountRoute, recoveryPublicRoute, type Defer } from './recovery.ts';
 import { paymentRoute, paystackWebhook } from './payments.ts';
+import { entitlementRoute } from './entitlements.ts';
 
 type Area = 'academic' | 'finance' | 'campus' | 'onboarding' | 'community' | 'opportunities' | 'announcements' | 'actions';
 type Entry = { id:string; area:Area; title:string; detail:string; date:string; category:string; status:string; amount:number; source:string; [key:string]:unknown };
@@ -148,13 +149,22 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     let body:Record<string,unknown>;
     try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
     const email=text(body.email,254,true)?.toLowerCase(),password=typeof body.password==='string'?body.password:'',turnstileToken=text(body.turnstileToken,2048,true);
-    if(!email||!password||password.length>128||!turnstileToken)return json({error:'Enter your email and password, and complete the security check.'},400);
+    if(!email||!password||password.length>128)return json({error:'Enter your email and password.'},400);
     if(!await rateAllowed(request,env,'login',email,8))return json({error:'Too many sign-in attempts. Try again in 15 minutes.'},429);
-    const challenge=await verifyTurnstile(request,env,turnstileToken,'login');
-    if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
+    // Ordinary sign-ins have no challenge. It is required after repeated failures for this account or from this address.
+    const risky=await failureCount(request,env,email)>=3||await failureCount(request,env,'*')>=10;
+    if(risky&&!turnstileToken)return json({error:'Please complete the security check to continue.',challengeRequired:true},428);
+    if(turnstileToken){
+      const challenge=await verifyTurnstile(request,env,turnstileToken,'login');
+      if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.',challengeRequired:!challenge.unavailable},challenge.unavailable?503:403);
+    }
     const row=await env.DB.prepare("SELECT u.id,u.email,u.password_hash,u.name,u.faculty,u.department,u.level,u.university_id,u.verification_status,v.name AS university,u.workspace_data,u.workspace_rev FROM users u JOIN universities v ON v.id=u.university_id WHERE u.email=? AND u.status='active'")
       .bind(email).first<UserRow&{password_hash:string;verification_status:string}>();
-    if(!row||!await checkPassword(password,row.password_hash))return json({error:'Email or password is incorrect.'},401);
+    if(!row||!await checkPassword(password,row.password_hash)) {
+      await recordFailure(request,env,email);await recordFailure(request,env,'*');
+      return json({error:'Email or password is incorrect.',challengeRequired:await failureCount(request,env,email)>=3},401);
+    }
+    await clearFailures(request,env,email);
     if(row.verification_status!=='verified')return json({error:row.verification_status==='rejected'?'This account was not approved. Contact the Campus Waymark administrator.':'Your account is waiting for manual student verification.'},403);
     const token=base64url(crypto.getRandomValues(new Uint8Array(32)));
     await env.DB.prepare("DELETE FROM sessions WHERE user_id=? AND expires_at<strftime('%Y-%m-%dT%H:%M:%fZ','now')").bind(row.id).run();
@@ -172,7 +182,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   const user=await currentUser(request,env);
   if(!user)return json({error:'Sign in required.'},401);
   if(url.pathname==='/api/me'&&request.method==='GET')return json({user:safeUser(user)});
-  const extra=await recoveryAccountRoute(request,env,url,user)||await paymentRoute(request,env,url,user);
+  const extra=await recoveryAccountRoute(request,env,url,user)||await paymentRoute(request,env,url,user)||await entitlementRoute(request,env,url,user);
   if(extra)return extra;
   if(url.pathname==='/api/admin/verification'&&request.method==='GET') {
     if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
@@ -278,11 +288,9 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   }
   if(url.pathname==='/api/auth/password/change'&&request.method==='POST') {
     let body:Record<string,unknown>;try{body=await readBody(request)}catch{return json({error:'Invalid request body'},400)}
-    const currentPassword=typeof body.currentPassword==='string'?body.currentPassword:'',newPassword=typeof body.newPassword==='string'?body.newPassword:'',turnstileToken=text(body.turnstileToken,2048,true);
-    if(!currentPassword||currentPassword.length>128||newPassword.length<12||newPassword.length>128||!turnstileToken)return json({error:'Enter the current password, a new password of 12–128 characters, and complete the security check.'},400);
+    const currentPassword=typeof body.currentPassword==='string'?body.currentPassword:'',newPassword=typeof body.newPassword==='string'?body.newPassword:'';
+    if(!currentPassword||currentPassword.length>128||newPassword.length<12||newPassword.length>128)return json({error:'Enter the current password and a new password of 12–128 characters.'},400);
     if(!await rateAllowed(request,env,'password-change',user.id,5))return json({error:'Too many password attempts. Try again in 15 minutes.'},429);
-    const challenge=await verifyTurnstile(request,env,turnstileToken,'password-change');
-    if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
     const record=await env.DB.prepare('SELECT password_hash FROM users WHERE id=? AND status=\'active\' AND verification_status=\'verified\'').bind(user.id).first<{password_hash:string}>();
     if(!record||!await checkPassword(currentPassword,record.password_hash))return json({error:'Current password is incorrect.'},401);
     if(currentPassword===newPassword)return json({error:'Choose a different new password.'},400);
