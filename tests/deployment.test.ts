@@ -42,6 +42,7 @@ test('account sessions persist workspaces and keep student records separate', as
     db.exec(readFileSync(new URL('../worker/migrations/0005_manual_verification.sql',import.meta.url),'utf8'));
     db.exec(readFileSync(new URL('../worker/migrations/0006_recovery_payments_bootstrap.sql',import.meta.url),'utf8'));
     db.exec(readFileSync(new URL('../worker/migrations/0007_workspace_revision.sql',import.meta.url),'utf8'));
+    db.exec(readFileSync(new URL('../worker/migrations/0008_owner_rotation_entitlements.sql',import.meta.url),'utf8'));
     const env={DB:{prepare(query:string){
       const statement=db.prepare(query);let values:unknown[]=[];
       return {bind(...args:unknown[]){values=args;return this;},async all(){return {results:statement.all(...values),success:true,meta:{changes:0}}},async first(){return statement.get(...values)||null},async run(){const result=statement.run(...values);return {results:[],success:true,meta:{changes:result.changes}}}};

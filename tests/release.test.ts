@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
-import worker from '../worker/index.ts';
+// WORKER_ENTRY lets the same suite run against the generated worker/index.js.
+const worker=(await import(process.env.WORKER_ENTRY||'../worker/index.ts')).default as {fetch(request:Request,env:never,ctx?:unknown):Promise<Response>};
 import { makePassword, passwordRounds, sha256 } from '../worker/shared.ts';
 
 const migration=(name:string)=>readFileSync(new URL('../worker/migrations/'+name,import.meta.url),'utf8');
@@ -13,7 +14,7 @@ let passwordStored='';
 // In-memory only. All outbound fetches are stubbed; an unexpected one fails the test.
 async function setup(extra:Record<string,string>={}) {
   const db=new DatabaseSync(':memory:');
-  for(const file of ['0001_catalog.sql','0002_catalog_details.sql','0003_accounts_workspace.sql','0004_communities_moderation.sql','0005_manual_verification.sql','0006_recovery_payments_bootstrap.sql','0007_workspace_revision.sql'])db.exec(migration(file));
+  for(const file of ['0001_catalog.sql','0002_catalog_details.sql','0003_accounts_workspace.sql','0004_communities_moderation.sql','0005_manual_verification.sql','0006_recovery_payments_bootstrap.sql','0007_university_maps.sql','0007_workspace_revision.sql','0008_owner_rotation_entitlements.sql'])db.exec(migration(file));
   db.exec("INSERT INTO universities(id,name,slug) VALUES('other','Other University','other')");
   passwordStored||=await makePassword(password);
   const addUser=(id:string,university='oau',role?:string,status='verified')=>{
@@ -28,7 +29,7 @@ async function setup(extra:Record<string,string>={}) {
     },
     TURNSTILE_SECRET_KEY:'test-turnstile',...extra
   };
-  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[],turnstileDown:false,hostname:'campus-waymark.pages.dev',used:new Set<string>()};
+  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[],ai:{mode:'ok',calls:[] as {url:string;key:string|null;body:Record<string,unknown>}[]},turnstileDown:false,hostname:'campus-waymark.pages.dev',used:new Set<string>()};
   const original=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
     const url=String(input),body=init?.body?JSON.parse(String(init.body)):{};
@@ -39,6 +40,13 @@ async function setup(extra:Record<string,string>={}) {
       // Single use tokens: the second redemption is refused, as Cloudflare does.
       if(token.startsWith('once-')){if(provider.used.has(token))return Response.json({success:false,'error-codes':['timeout-or-duplicate']});provider.used.add(token)}
       return Response.json({success:true,action:token.replace(/^once-/,''),hostname:provider.hostname});
+    }
+    if(url.startsWith('https://generativelanguage.googleapis.com/')) {
+      provider.ai.calls.push({url,key:new Headers(init?.headers).get('x-goog-api-key'),body});
+      if(provider.ai.mode==='429')return new Response('{}',{status:429});
+      if(provider.ai.mode==='500')return new Response('{}',{status:500});
+      if(provider.ai.mode==='blocked')return Response.json({promptFeedback:{blockReason:'SAFETY'}});
+      return Response.json({candidates:[{content:{parts:[{text:'thinking',thought:true},{text:'Mitosis is cell division.'}]}}],usageMetadata:{promptTokenCount:30,candidatesTokenCount:9}});
     }
     if(url==='https://relay.test/send'){provider.mail.push(body);return Response.json({})}
     if(provider.down)throw new Error('network');
@@ -115,30 +123,72 @@ test('email recovery is closed without a relay and only mails verified addresses
   }finally{t.close()}
 });
 
-test('owner claim needs the secret and an already verified account, and works once',async()=>{
-  const secret='test-only-bootstrap-value-000000000000';
-  const claim=(t:Awaited<ReturnType<typeof setup>>,id:string,value=secret)=>t.send('/api/bootstrap/claim',{secret:value,email:id+'@example.test',password,turnstileToken:'owner-claim'});
-  const none=await setup();
-  try{none.addUser('owner');assert.equal((await claim(none,'owner')).status,403)}finally{none.close()}
-  // The old pending account policy flag must have no effect any more.
-  const pending=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_BOOTSTRAP_ALLOW_PENDING:'true'});
+test('owner provisioning: pinned email, one time secret, server side role, rotation recovers',async()=>{
+  const secret='test-only-bootstrap-value-000000000000',rotated='test-only-rotated-value-111111111111111';
+  const ownerPassword='owner password long enough';
+  const claim=(t:Awaited<ReturnType<typeof setup>>,email:string,value=secret,pass=ownerPassword,token='owner-claim')=>t.send('/api/bootstrap/claim',{secret:value,email,password:pass,turnstileToken:token,role:'platform_admin'});
+  const roles=(t:Awaited<ReturnType<typeof setup>>)=>t.count("SELECT COUNT(*) n FROM user_roles WHERE role='platform_admin'");
+  for(const env of [{},{OWNER_EMAIL:'owner@example.test'},{OWNER_BOOTSTRAP_SECRET:secret}] as Record<string,string>[]) {
+    const closed=await setup(env);
+    try{assert.equal((await claim(closed,'owner@example.test')).status,403,JSON.stringify(Object.keys(env)));assert.equal(roles(closed),0)}finally{closed.close()}
+  }
+  const t=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_EMAIL:'Owner@Example.test'});
   try{
-    pending.addUser('owner','oau',undefined,'pending');
-    assert.equal((await claim(pending,'owner')).status,403,'secret alone is not identity');
-    assert.equal(pending.count("SELECT COUNT(*) n FROM user_roles WHERE role='platform_admin'"),0);
-    assert.equal(pending.count("SELECT COUNT(*) n FROM users WHERE verification_status='verified'"),0);
-  }finally{pending.close()}
-  const t=await setup({OWNER_BOOTSTRAP_SECRET:secret});
-  try{
-    t.addUser('owner');t.addUser('intruder');
-    assert.equal((await claim(t,'intruder','wrong-value-wrong-value-wrong-value-00')).status,403);
-    assert.equal((await t.send('/api/bootstrap/claim',{secret,email:'owner@example.test',password:'not the password',turnstileToken:'owner-claim'})).status,403);
-    assert.equal((await t.send('/api/bootstrap/claim',{secret,email:'owner@example.test',password,turnstileToken:'login'})).status,403,'wrong Turnstile action');
-    assert.equal((await claim(t,'owner')).status,200);
-    assert.equal((await claim(t,'owner')).status,403);
-    assert.equal((await claim(t,'intruder')).status,403);
-    assert.equal(t.count("SELECT COUNT(*) n FROM user_roles WHERE role='platform_admin'"),1);
+    t.addUser('intruder');
+    assert.equal((await claim(t,'intruder@example.test')).status,403,'only the pinned email');
+    assert.equal((await claim(t,'owner@example.test','wrong-value-wrong-value-wrong-value-00')).status,403);
+    assert.equal((await claim(t,'owner@example.test',secret,'short')).status,403);
+    assert.equal((await claim(t,'owner@example.test',secret,ownerPassword,'login')).status,403,'wrong Turnstile action');
+    assert.equal(roles(t),0);
+    assert.equal((await claim(t,'owner@example.test')).status,200,'creates the account itself');
+    assert.equal(roles(t),1);
     assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='owner_bootstrapped'"),1);
+    const login=await t.send('/api/auth/login',{email:'owner@example.test',password:ownerPassword});
+    assert.equal(login.status,200);
+    const ownerCookie=(login.headers.get('set-cookie')||'').split(';')[0];
+    assert.equal((await t.send('/api/admin/universities',{name:'Another University',slug:'another'},ownerCookie)).status,201);
+    assert.equal((await claim(t,'owner@example.test')).status,403,'consumed secret cannot be replayed');
+    assert.equal((await claim(t,'owner@example.test',secret,'a different long password')).status,403);
+    assert.equal(roles(t),1);
+    // Recovery: a rotated secret lets the owner back in with a new password and ends old sessions.
+    t.env.OWNER_BOOTSTRAP_SECRET=rotated;
+    assert.equal((await claim(t,'intruder@example.test',rotated)).status,403,'recovery is owner only');
+    assert.equal((await claim(t,'owner@example.test',rotated,'brand new owner password')).status,200);
+    assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='owner_recovered'"),1);
+    assert.equal((await t.send('/api/me',undefined,ownerCookie)).status,401,'old session revoked');
+    assert.equal((await t.send('/api/auth/login',{email:'owner@example.test',password:ownerPassword})).status,401);
+    assert.equal((await t.send('/api/auth/login',{email:'owner@example.test',password:'brand new owner password'})).status,200);
+    assert.equal((await claim(t,'owner@example.test',rotated,'another owner password!')).status,403,'rotated secret is consumed too');
+    assert.equal(roles(t),1);
+  }finally{t.close()}
+  // An existing administrator who is not the owner blocks a first claim.
+  const other=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_EMAIL:'owner@example.test'});
+  try{other.addUser('boss','oau','platform_admin');assert.equal((await claim(other,'owner@example.test')).status,403);assert.equal(roles(other),1)}finally{other.close()}
+  // A pre-registered pending account for the owner address is taken over by the secret holder, not by the registrant.
+  const squat=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_EMAIL:'squatter@example.test'});
+  try{
+    squat.addUser('squatter','oau',undefined,'pending');
+    assert.equal((await claim(squat,'squatter@example.test')).status,200);
+    assert.equal((await squat.send('/api/auth/login',{email:'squatter@example.test',password})).status,401,'registrant password no longer works');
+    assert.equal((await squat.send('/api/auth/login',{email:'squatter@example.test',password:ownerPassword})).status,200);
+  }finally{squat.close()}
+});
+
+test('login is challenge free until failures make it risky, then needs a real token',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('student');
+    const ip={'CF-Connecting-IP':'198.51.100.7'},login=(pass:string,token?:string)=>t.send('/api/auth/login',{email:'student@example.test',password:pass,...(token?{turnstileToken:token}:{})},'',ip);
+    assert.equal((await login(password)).status,200,'no widget needed');
+    for(let i=0;i<3;i++)assert.equal((await login('wrong password here')).status,401);
+    const gated=await login(password);
+    assert.equal(gated.status,428);assert.equal((await gated.json() as {challengeRequired:boolean}).challengeRequired,true);
+    assert.equal((await login(password,'expired-x')).status,403);
+    assert.equal((await login(password,'login')).status,200);
+    assert.equal((await login(password)).status,200,'success clears the risk');
+    // A single address spraying many accounts is challenged too.
+    for(let i=0;i<10;i++)await t.send('/api/auth/login',{email:'nobody'+i+'@example.test',password:'whatever long'},'',{'CF-Connecting-IP':'198.51.100.9'});
+    assert.equal((await t.send('/api/auth/login',{email:'student@example.test',password},'',{'CF-Connecting-IP':'198.51.100.9'})).status,428);
   }finally{t.close()}
 });
 
@@ -159,7 +209,8 @@ test('Turnstile: expired, reused, wrong action, wrong hostname and outages are r
     t.provider.turnstileDown=true;
     assert.equal((await login('login')).status,503,'fails closed, not open');
     t.provider.turnstileDown=false;
-    assert.equal((await t.send('/api/auth/login',{email:'student@example.test',password})).status,400,'token is mandatory');
+    assert.equal((await t.send('/api/auth/recovery/redeem',{token:'x'.repeat(43),newPassword:password})).status,400,'token is mandatory on sensitive public forms');
+    assert.equal((await t.send('/api/auth/register',{email:'n@example.test',password,name:'N'})).status,400,'and at registration');
   }finally{t.close()}
   const unset=await setup({TURNSTILE_SECRET_KEY:''});
   try{unset.addUser('student');assert.equal((await unset.send('/api/auth/login',{email:'student@example.test',password,turnstileToken:'login'})).status,503)}finally{unset.close()}
@@ -296,5 +347,70 @@ test('an item that names an unconfigured provider is never offered or started',a
     assert.equal(view.enabled,false);assert.equal(view.items.length,0);
     assert.equal((await t.send('/api/payments',{itemId:'r'},cookie)).status,503);
     assert.equal(t.count('SELECT COUNT(*) n FROM payment_records'),0);
+  }finally{t.close()}
+});
+
+const aiEnv={GEMINI_API_KEY:'gemini-test-key',GEMINI_MODEL:'model-under-test'};
+test('AI assistant: server side key, grounding, quotas, refunds and tenant isolation',async()=>{
+  const off=await setup();
+  try{off.addUser('student');assert.equal((await off.send('/api/ai/ask',{question:'What is mitosis?'},(await off.login('student')).cookie)).status,503)}finally{off.close()}
+  const t=await setup(aiEnv);
+  try{
+    t.addUser('student');t.addUser('foreign','other');
+    t.db.prepare("INSERT INTO catalog(id,university,area,title,detail,source,status,verification) VALUES (?,?,?,?,?,?,?,?)").run('c1','Obafemi Awolowo University','guide','Registration steps','Visit the portal registration page','https://example.test','Published','Verified');
+    t.db.prepare("INSERT INTO catalog(id,university,area,title,detail,source,status,verification) VALUES (?,?,?,?,?,?,?,?)").run('c2','Obafemi Awolowo University','guide','Registration rumour','Unreviewed registration claim','','Pending','Unverified');
+    t.db.prepare("INSERT INTO catalog(id,university,area,title,detail,source,status,verification) VALUES (?,?,?,?,?,?,?,?)").run('c3','Other University','guide','Registration elsewhere','Another school','','Published','Verified');
+    const cookie=(await t.login('student')).cookie,ask=(q:string,c=cookie)=>t.send('/api/ai/ask',{question:q},c);
+    assert.equal((await t.send('/api/ai/ask',{question:'hello there'})).status,401);
+    assert.equal((await ask('hi')).status,400);
+    const ok=await ask('How do I do registration this session?');assert.equal(ok.status,200);
+    const answer=await ok.json() as {answer:string;sources:string[];notice:string};
+    assert.equal(answer.answer,'Mitosis is cell division.','thinking parts are dropped');
+    assert.deepEqual(answer.sources,['Registration steps'],'only published verified entries of the same university');
+    assert.match(answer.notice,/not official/);
+    const call=t.provider.ai.calls[0];
+    assert.equal(call.key,'gemini-test-key');assert.ok(!call.url.includes('gemini-test-key'),'key is a header, never a URL');
+    assert.ok(call.url.includes('model-under-test:generateContent'));
+    const sent=JSON.stringify(call.body);assert.ok(sent.includes('Registration steps')&&!sent.includes('Unreviewed')&&!sent.includes('Another school'));
+    assert.ok(!JSON.stringify(await (await t.send('/api/entitlements',undefined,cookie)).json()).includes('gemini-test-key'));
+    t.db.exec("UPDATE plans SET ai_requests_per_month=2 WHERE id='free'");
+    t.provider.ai.mode='500';assert.equal((await ask('Explain osmosis please')).status,503);
+    t.provider.ai.mode='429';assert.equal((await ask('Explain osmosis please')).status,503);
+    t.provider.ai.mode='blocked';assert.equal((await ask('Explain osmosis please')).status,422);
+    assert.equal(t.count("SELECT used n FROM usage_counters"),1,'failures do not consume quota');
+    t.provider.ai.mode='ok';assert.equal((await ask('Explain osmosis please')).status,200);
+    const blocked=await ask('Explain diffusion please');assert.equal(blocked.status,402);assert.equal((await blocked.json() as {upgrade:boolean}).upgrade,true);
+    const view=await (await t.send('/api/entitlements',undefined,cookie)).json() as {plan:{id:string};ai:{limit:number;used:number}};
+    assert.deepEqual([view.plan.id,view.ai.limit,view.ai.used],['free',2,2]);
+    assert.equal(t.count("SELECT COUNT(*) n FROM ai_usage_log WHERE outcome='ok'"),2);
+    assert.ok(!JSON.stringify(t.db.prepare('SELECT * FROM ai_usage_log').all()).includes('osmosis'),'prompts are not logged');
+    assert.equal((await ask('Explain osmosis please',(await t.login('foreign')).cookie)).status,200,'quota is per student');
+  }finally{t.close()}
+});
+
+test('premium: verified payment grants once, raises limits, expires and is revoked on refund',async()=>{
+  const items=JSON.stringify([{id:'prem',universityId:'oau',label:'Premium month',amountMinor:150000,currency:'NGN',grant:{plan:'premium',days:30}},{id:'bad',universityId:'oau',label:'Bad grant',amountMinor:100,currency:'NGN',grant:{plan:'admin',days:30}}]);
+  const t=await setup({...aiEnv,PAYSTACK_SECRET_KEY:'sk_test_unit',PAYSTACK_WEBHOOK_SECRET:'whsec_unit',PAYMENT_ITEMS:items});
+  try{
+    t.addUser('student');const cookie=(await t.login('student')).cookie;
+    const plan=async()=>(await (await t.send('/api/entitlements',undefined,cookie)).json() as {plan:{id:string;premium:boolean};ai:{limit:number}});
+    assert.equal((await plan()).plan.id,'free');
+    assert.equal(((await (await t.send('/api/payments',undefined,cookie)).json()) as {items:{id:string}[]}).items.map(i=>i.id).join(),'prem','invalid grant items are never offered');
+    const {reference}=await (await t.send('/api/payments',{itemId:'prem'},cookie)).json() as {reference:string};
+    const tx=(status:string)=>({id:9,status,reference,amount:150000,currency:'NGN',domain:'test',customer:{email:'student@example.test'},metadata:{user_id:'student',university_id:'oau'}});
+    t.provider.transaction={...tx('abandoned')};await t.send('/api/payments/'+reference+'/verify',{},cookie);
+    assert.equal((await plan()).plan.id,'free','pending payment grants nothing');
+    t.provider.transaction=tx('success');
+    for(let i=0;i<3;i++)await t.send('/api/payments/'+reference+'/verify',{},cookie);
+    const body=JSON.stringify({event:'charge.success',data:{id:9,reference}}),at=Math.floor(Date.now()/1000);
+    await t.send('/api/payments/webhook/paystack',body,'',{'Paystack-Signature':'t='+at+',v1=x:'+createHmac('sha512','whsec_unit').update(at+'.'+body).digest('hex')});
+    const premium=await plan();assert.deepEqual([premium.plan.id,premium.plan.premium,premium.ai.limit],['premium',true,300]);
+    assert.equal(t.count('SELECT COUNT(*) n FROM subscriptions'),1,'repeat verification and webhooks grant once');
+    t.db.exec("UPDATE subscriptions SET expires_at='2000-01-01T00:00:00.000Z'");
+    assert.equal((await plan()).plan.id,'free','expiry needs no background job');
+    t.db.exec("UPDATE subscriptions SET expires_at='2999-01-01T00:00:00.000Z'");
+    assert.equal((await plan()).plan.id,'premium');
+    t.provider.transaction=tx('reversed');await t.send('/api/payments/'+reference+'/verify',{},cookie);
+    assert.equal((await plan()).plan.id,'free','refund revokes the entitlement');
   }finally{t.close()}
 });
