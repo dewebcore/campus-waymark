@@ -13,7 +13,7 @@ The release includes tenant-configured campus maps, protected account recovery a
 | Resource | Value |
 | --- | --- |
 | Worker | `campus-waymark-server` |
-| D1 database | `campus-waymark` |
+| D1 database | `campus-waymark-db` |
 | D1 ID | `87b53da7-d89a-4acb-8f9d-fc42e698cde0` |
 | D1 binding | `DB` |
 | Assets binding | `ASSETS` |
