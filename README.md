@@ -14,6 +14,7 @@ Live sites: [Cloudflare Pages](https://campus-waymark.pages.dev) · [GitHub Page
 - University-scoped course, faculty, department and study group communities with posts, comments, reporting and moderator-only post actions.
 - Database-driven university selection for registration and workspace profiles. Only universities provisioned in the production `universities` table are available; OAU is currently the only provisioned institution.
 - Tenant-scoped operator console for student review, community report moderation, catalog publishing, university provisioning, and moderator/university administrator assignment. The first platform owner is claimed once with a Cloudflare secret.
+- Server side study assistant (Gemini) with plans, monthly quotas and premium entitlements granted only by verified payments.
 - Paystack checkout with server side verification and signed webhooks. Off until credentials and approved items are configured.
 - Published catalog reads from D1, source and verification labels, and installable PWA shell with offline asset caching.
 - Prepared D1 schemas for notification history, administrative roles, audit events.
@@ -37,3 +38,7 @@ The Worker uses the existing `campus-waymark-server` Worker and `campus-waymark`
 Email delivery is not configured. Paystack credentials are not configured, so no payments are available, and Remita is not implemented. Institutional integrations and privileged OAU data are not assumed. Only sources explicitly marked as verified should be presented as independently verified university information.
 
 The code supports multi-university operation, but the production tenant directory currently contains only OAU. Additional institutions need reviewed local content, trusted student-verification processes, moderator coverage, privacy review, and a support owner before students are invited. The first platform administrator uses the one time owner claim. No independent security audit or regulatory compliance review is claimed. See [operations](docs/operations.md) for operator setup and rollout steps.
+
+## Status and deployment
+
+See [docs/status.md](docs/status.md) for what is and is not built, and [docs/operations.md](docs/operations.md) for release order, Worker deployment (`worker/index.ts` and the generated `worker/index.js`), owner provisioning and every secret. Run `npm run verify` before releasing.
