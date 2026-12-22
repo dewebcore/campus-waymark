@@ -41,16 +41,20 @@ function Protected({action,apiBase,title,label,children,onSubmit}:{action:'recov
 const newPasswordField=<label>New password<input name="newPassword" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/></label>;
 
 export function RecoveryPanel({apiBase}:{apiBase:string}) {
-  const emailEnabled=useEmailRecovery(apiBase);
+  const emailEnabled=useEmailRecovery(apiBase),[viaEmail,setViaEmail]=useState(false);
   const post=(path:string,body:unknown)=>api<{message:string}>(apiBase+path,body).then(d=>d.message);
   if(entryLink?.kind==='verify-email')return <section className="panel account-panel"><Protected apiBase={apiBase} action="recover" title="Verify your email" label="Verify email" onSubmit={(_,turnstileToken)=>post('/api/auth/email/confirm',{token:entryLink.token,turnstileToken})}/></section>;
+  // One form, one security check at a time.
   return <section className="panel account-panel">
-    <Protected apiBase={apiBase} action="recover" title="Recover your account" label="Set new password" onSubmit={(v,turnstileToken)=>post('/api/auth/recovery/redeem',{token:String(v.get('token')).trim(),newPassword:v.get('newPassword'),turnstileToken})}>
-      <label>Recovery code<input name="token" required maxLength={128} autoComplete="off" defaultValue={entryLink?.kind==='recover'?entryLink.token:''}/></label>{newPasswordField}
-    </Protected>
-    {emailEnabled&&<Protected apiBase={apiBase} action="recover" title="Or email a recovery link" label="Send link" onSubmit={(v,turnstileToken)=>post('/api/auth/recovery/email',{email:v.get('email'),turnstileToken})}>
-      <label>Verified email<input name="email" type="email" required maxLength={254}/></label>
-    </Protected>}
+    {viaEmail&&emailEnabled?
+      <Protected key="email" apiBase={apiBase} action="recover" title="Email me a recovery link" label="Send link" onSubmit={(v,turnstileToken)=>post('/api/auth/recovery/email',{email:v.get('email'),turnstileToken})}>
+        <label>Verified email<input name="email" type="email" required maxLength={254}/></label>
+      </Protected>:
+      <Protected key="code" apiBase={apiBase} action="recover" title="Recover your account" label="Set new password" onSubmit={(v,turnstileToken)=>post('/api/auth/recovery/redeem',{token:String(v.get('token')).trim(),newPassword:v.get('newPassword'),turnstileToken})}>
+        <p className="meta">Ask your university administrator for a recovery code after they confirm who you are.</p>
+        <label>Recovery code<input name="token" required maxLength={128} autoComplete="off" defaultValue={entryLink?.kind==='recover'?entryLink.token:''}/></label>{newPasswordField}
+      </Protected>}
+    {emailEnabled&&<button type="button" className="text-button" onClick={()=>setViaEmail(!viaEmail)}>{viaEmail?'I have a recovery code':'Email me a link instead'}</button>}
   </section>;
 }
 export function EmailVerification({apiBase}:{apiBase:string}) {
@@ -60,9 +64,9 @@ export function EmailVerification({apiBase}:{apiBase:string}) {
 }
 export function OwnerClaim({apiBase}:{apiBase:string}) {
   return <section className="panel account-panel"><Protected apiBase={apiBase} action="owner-claim" title="Claim platform ownership" label="Claim once" onSubmit={(v,turnstileToken)=>api<{message:string}>(apiBase+'/api/bootstrap/claim',{email:v.get('email'),password:v.get('password'),secret:v.get('secret'),turnstileToken}).then(d=>d.message)}>
-    <p className="meta">Register your account first, then enter its details and the bootstrap secret.</p>
-    <label>Email<input name="email" type="email" required maxLength={254}/></label>
-    <label>Account password<input name="password" type="password" autoComplete="current-password" required maxLength={128}/></label>
+    <p className="meta">Use the owner email set in Cloudflare and the bootstrap secret. This creates or resets the owner account.</p>
+    <label>Owner email<input name="email" type="email" required maxLength={254}/></label>
+    <label>Choose an owner password<input name="password" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/></label>
     <label>Bootstrap secret<input name="secret" type="password" autoComplete="off" required maxLength={256}/></label>
   </Protected></section>;
 }
@@ -123,4 +127,21 @@ export function PaymentsAttention({apiBase,signedIn}:{apiBase:string;signedIn:bo
   useEffect(()=>{if(signedIn)void load();else setItems(null)},[signedIn,load]);
   if(!signedIn||!items?.length)return null;
   return <section className="panel"><div className="panel-head"><h3>Payments needing attention</h3></div>{status}{items.map(p=><article className="community-post" key={p.reference}><strong>{p.purpose}</strong> <span className="pill">{labels[p.status]||p.status}</span><p className="meta">{amount(p.amountMinor,p.currency)} · {p.reference}</p><button className="text-button" disabled={busy} aria-busy={busy} onClick={()=>void run(async()=>{const r=await api<{status:string}>(apiBase+'/api/payments/'+p.reference+'/verify',{});await load();return 'Payment status: '+(labels[r.status]||r.status)})}>Check status</button></article>)}</section>;
+}
+
+type Entitlements={plan:{id:string;name:string;premium:boolean;expiresAt:string|null};ai:{available:boolean;limit:number;used:number;resetsAt:string}};
+// Study assistant. Limits and plan come from the server; this panel only displays them.
+export function AssistantPanel({apiBase}:{apiBase:string}) {
+  const [info,setInfo]=useState<Entitlements|null>(null),[answer,setAnswer]=useState<{answer:string;sources:string[];notice:string}|null>(null),{busy,run,status}=useTask();
+  const load=useCallback(()=>api<Entitlements>(apiBase+'/api/entitlements').then(setInfo).catch(()=>setInfo(null)),[apiBase]);
+  useEffect(()=>{void load()},[load]);
+  if(!info)return null;
+  const left=Math.max(0,info.ai.limit-info.ai.used);
+  const submit=(e:React.FormEvent<HTMLFormElement>)=>{e.preventDefault();const form=e.currentTarget,question=String(new FormData(form).get('question')||'');setAnswer(null);
+    void run(async()=>{try{setAnswer(await api(apiBase+'/api/ai/ask',{question}));form.reset();return 'Answer ready.'}finally{void load()}})};
+  return <section className="panel account-panel"><div className="panel-head"><h2>Study assistant</h2><span className="pill">{info.plan.name}{info.plan.expiresAt?' until '+new Date(info.plan.expiresAt).toLocaleDateString():''}</span></div>
+    <p className="meta">{info.ai.available?left+' of '+info.ai.limit+' requests left this month.':'The assistant has not been switched on yet.'}</p>
+    {info.ai.available&&<form className="form" onSubmit={submit}><label>Ask a study or campus question<textarea name="question" required minLength={3} maxLength={2000}/></label>{status}<button className="primary" aria-busy={busy} disabled={busy||left===0}>{busy?'Thinking…':'Ask'}</button></form>}
+    {answer&&<div className="notice" role="region" aria-label="Assistant answer"><p style={{whiteSpace:'pre-wrap'}}>{answer.answer}</p>{answer.sources.length>0&&<p className="meta">Verified campus entries used: {answer.sources.join(', ')}</p>}<p className="meta">{answer.notice}</p></div>}
+  </section>;
 }
