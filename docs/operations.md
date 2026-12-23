@@ -8,7 +8,7 @@ For local integrated development, run `npm run worker:dev`. Wrangler uses the ex
 
 ## Production database
 
-The Worker configuration preserves the existing `campus-waymark-server` Worker, `campus-waymark` database ID and `DB` binding. New migrations are in `worker/migrations/0003_accounts_workspace.sql`, `0004_communities_moderation.sql` and `0005_manual_verification.sql`, after the existing catalog migrations.
+The Worker configuration preserves the existing `campus-waymark-server` Worker, `campus-waymark-db` database ID and `DB` binding. New migrations are in `worker/migrations/0003_accounts_workspace.sql`, `0004_communities_moderation.sql` and `0005_manual_verification.sql`, after the existing catalog migrations.
 
 Before remote migration:
 
