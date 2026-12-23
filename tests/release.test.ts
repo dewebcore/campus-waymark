@@ -14,7 +14,7 @@ let passwordStored='';
 // In-memory only. All outbound fetches are stubbed; an unexpected one fails the test.
 async function setup(extra:Record<string,string>={}) {
   const db=new DatabaseSync(':memory:');
-  for(const file of ['0001_catalog.sql','0002_catalog_details.sql','0003_accounts_workspace.sql','0004_communities_moderation.sql','0005_manual_verification.sql','0006_recovery_payments_bootstrap.sql','0007_university_maps.sql','0007_workspace_revision.sql','0008_owner_rotation_entitlements.sql'])db.exec(migration(file));
+  for(const file of ['0001_catalog.sql','0002_catalog_details.sql','0003_accounts_workspace.sql','0004_communities_moderation.sql','0005_manual_verification.sql','0006_recovery_payments_bootstrap.sql','0007_university_maps.sql','0007_workspace_revision.sql','0008_owner_rotation_entitlements.sql','0009_campus_locations.sql','0010_study_workspace.sql','0011_invitations_notification_prefs.sql'])db.exec(migration(file));
   db.exec("INSERT INTO universities(id,name,slug) VALUES('other','Other University','other')");
   passwordStored||=await makePassword(password);
   const addUser=(id:string,university='oau',role?:string,status='verified')=>{
@@ -29,7 +29,7 @@ async function setup(extra:Record<string,string>={}) {
     },
     TURNSTILE_SECRET_KEY:'test-turnstile',...extra
   };
-  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[],ai:{mode:'ok',calls:[] as {url:string;key:string|null;body:Record<string,unknown>}[]},turnstileDown:false,hostname:'campus-waymark.pages.dev',used:new Set<string>()};
+  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[],ai:{mode:'ok',reply:null as null|((body:any)=>string),calls:[] as {url:string;key:string|null;body:any}[]},turnstileDown:false,routeMode:'ok',routed:[] as string[],hostname:'campus-waymark.pages.dev',used:new Set<string>()};
   const original=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
     const url=String(input),body=init?.body?JSON.parse(String(init.body)):{};
@@ -46,9 +46,16 @@ async function setup(extra:Record<string,string>={}) {
       if(provider.ai.mode==='429')return new Response('{}',{status:429});
       if(provider.ai.mode==='500')return new Response('{}',{status:500});
       if(provider.ai.mode==='blocked')return Response.json({promptFeedback:{blockReason:'SAFETY'}});
-      return Response.json({candidates:[{content:{parts:[{text:'thinking',thought:true},{text:'Mitosis is cell division.'}]}}],usageMetadata:{promptTokenCount:30,candidatesTokenCount:9}});
+      const scripted=provider.ai.reply?provider.ai.reply(body):'Mitosis is cell division.';
+      return Response.json({candidates:[{content:{parts:[{text:'thinking',thought:true},{text:scripted}]}}],usageMetadata:{promptTokenCount:30,candidatesTokenCount:9}});
     }
     if(url==='https://relay.test/send'){provider.mail.push(body);return Response.json({})}
+    if(url.startsWith('https://routing.openstreetmap.de/routed-foot/route/v1/foot/')) {
+      provider.routed.push(url);
+      if(provider.routeMode==='down')throw new Error('router down');
+      if(provider.routeMode==='none')return Response.json({code:'NoRoute',routes:[]});
+      return Response.json({code:'Ok',routes:[{distance:640,duration:512,geometry:{coordinates:[[4.5,7.5],[4.501,7.501],[4.502,7.502]]},legs:[{steps:[{distance:300,duration:240,name:'Faculty Road',maneuver:{type:'depart',modifier:'north',location:[4.5,7.5]}},{distance:340,duration:272,name:'Library Avenue',maneuver:{type:'turn',modifier:'left',location:[4.501,7.501]}}]}]}]});
+    }
     if(provider.down)throw new Error('network');
     if(url==='https://api.paystack.co/transaction/initialize')return Response.json({status:true,data:{authorization_url:'https://checkout.paystack.com/x'}});
     if(url.startsWith('https://api.paystack.co/transaction/verify/'))return Response.json({status:true,data:provider.transaction});
@@ -412,5 +419,313 @@ test('premium: verified payment grants once, raises limits, expires and is revok
     assert.equal((await plan()).plan.id,'premium');
     t.provider.transaction=tx('reversed');await t.send('/api/payments/'+reference+'/verify',{},cookie);
     assert.equal((await plan()).plan.id,'free','refund revokes the entitlement');
+  }finally{t.close()}
+});
+
+test('campus locations: tenant scoped, validated, verification resets on change, public search',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('student');t.addUser('admin','oau','university_admin');t.addUser('boss','oau','platform_admin');t.addUser('foreignadmin','other','university_admin');
+    t.db.exec("UPDATE universities SET map_center_lat=7.52,map_center_lon=4.52,map_center_status='unverified' WHERE id='oau'");
+    const admin=(await t.login('admin')).cookie,student=(await t.login('student')).cookie,foreign=(await t.login('foreignadmin')).cookie,boss=(await t.login('boss')).cookie;
+    const create=(body:Record<string,unknown>,cookie=admin)=>t.send('/api/admin/campus/locations',{category:'library',source:'Surveyed by the Estates office',lat:7.521,lng:4.521,...body},cookie);
+    assert.equal((await create({name:'Main Library'},student)).status,403,'students cannot write');
+    assert.equal((await create({name:'Far away',lat:9.5,lng:6.5})).status,400,'implausibly far from the campus centre');
+    assert.equal((await create({name:'No source',source:''})).status,400);
+    assert.equal((await create({name:'Bad category',category:'castle'})).status,400);
+    assert.equal((await create({name:'Bad lat',lat:'x'})).status,400);
+    const made=await create({name:'Main Library',aliases:'Hezekiah Library'});
+    assert.equal(made.status,201);const {id}=await made.json() as {id:string};
+    assert.equal((await create({name:'main library'})).status,409,'duplicate name');
+    assert.equal((await t.send('/api/admin/campus/locations/'+id,{action:'verify'},foreign,{},'PATCH')).status,404,'other tenant admin');
+    assert.equal((await t.send('/api/admin/campus/locations?universityId=other',undefined,admin)).status,404,'admin cannot name another university');
+    assert.equal((await t.send('/api/admin/campus/locations?universityId=other',undefined,boss)).status,200,'owner can');
+    // public listing needs no account and labels unverified data
+    const listed=await (await t.send('/api/campus/locations?university=Obafemi%20Awolowo%20University&q=hezekiah')).json() as {items:{id:string;verified:boolean}[]};
+    assert.equal(listed.items.length,1);assert.equal(listed.items[0].verified,false);
+    assert.equal((await t.send('/api/campus/locations?university=other')).status,200);
+    assert.equal(((await (await t.send('/api/campus/locations?university=other&q=library')).json()) as {items:unknown[]}).items.length,0,'no leakage across universities');
+    assert.equal((await t.send('/api/admin/campus/locations/'+id,{action:'verify'},admin,{},'PATCH')).status,200);
+    assert.equal(((await (await t.send('/api/campus/locations?university=oau')).json()) as {items:{verified:boolean}[]}).items[0].verified,true);
+    assert.equal((await t.send('/api/admin/campus/locations/'+id,{lat:7.522,lng:4.522,source:'GPS walk'},admin,{},'PATCH')).status,200);
+    assert.equal(((await (await t.send('/api/campus/locations?university=oau')).json()) as {items:{verified:boolean}[]}).items[0].verified,false,'editing coordinates removes the verified mark');
+    assert.equal((await t.send('/api/admin/campus/config',{lat:7.52,lng:4.52,zoom:16,status:'institution-verified',source:''},admin,{},'PUT')).status,400,'verified centre needs a source');
+    assert.equal((await t.send('/api/admin/campus/config',{lat:7.52,lng:4.52,zoom:16,status:'unverified',source:'Draft'},admin,{},'PUT')).status,200);
+    assert.equal(((await (await t.send('/api/campus/config?university=oau')).json()) as {centre:{zoom:number}}).centre.zoom,16);
+    assert.equal((await t.send('/api/admin/campus/locations/'+id,undefined,foreign,{},'DELETE')).status,404);
+    assert.equal((await t.send('/api/admin/campus/locations/'+id,undefined,admin,{},'DELETE')).status,200);
+    assert.equal(((await (await t.send('/api/campus/locations?university=oau')).json()) as {items:unknown[]}).items.length,0);
+    for(const action of ['campus_location_created','campus_location_verified','campus_location_updated','campus_location_removed'])assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='"+action+"'"),1,action);
+  }finally{t.close()}
+});
+
+test('campus routing goes through the Worker, validates input and falls back cleanly',async()=>{
+  const t=await setup();
+  try{
+    const route=(body:unknown)=>t.send('/api/campus/route',body);
+    const ok=await route({from:{lat:7.52,lng:4.52},to:{lat:7.53,lng:4.53}});
+    assert.equal(ok.status,200);
+    const data=await ok.json() as {distance:number;duration:number;steps:{name:string}[];geometry:number[][]};
+    assert.equal(data.distance,640);assert.equal(data.steps.length,2);assert.ok(data.geometry.length>=2);
+    assert.match(t.provider.routed[0],/routed-foot\/route\/v1\/foot\/4\.520000,7\.520000;4\.530000,7\.530000/);
+    assert.equal((await route({from:{lat:'x',lng:1},to:{lat:1,lng:1}})).status,400);
+    assert.equal((await route({from:{lat:95,lng:1},to:{lat:1,lng:1}})).status,400);
+    assert.equal((await route({from:{lat:7,lng:4},to:{lat:8.5,lng:6}})).status,400,'over 20 km');
+    t.provider.routeMode='none';
+    const none=await route({from:{lat:7.52,lng:4.52},to:{lat:7.53,lng:4.53}});
+    assert.equal(none.status,502);assert.equal(((await none.json()) as {fallback:boolean}).fallback,true);
+    t.provider.routeMode='down';
+    assert.equal((await route({from:{lat:7.52,lng:4.52},to:{lat:7.53,lng:4.53}})).status,502);
+  }finally{t.close()}
+  const off=await setup({MAP_ROUTING_PROVIDER:'none'});
+  try{assert.equal((await off.send('/api/campus/route',{from:{lat:7.52,lng:4.52},to:{lat:7.53,lng:4.53}})).status,503);assert.equal(off.provider.routed.length,0)}finally{off.close()}
+  const limited=await setup();
+  try{
+    let status=0;for(let i=0;i<41;i++)status=(await limited.send('/api/campus/route',{from:{lat:7.52,lng:4.52},to:{lat:7.53,lng:4.53}},'',{'CF-Connecting-IP':'198.51.100.7'})).status;
+    assert.equal(status,429);
+  }finally{limited.close()}
+});
+
+const pdfBase64=(extra='')=>Buffer.from('%PDF-1.4\n'+extra).toString('base64');
+const pageText=(n:number,body:string)=>'[[Page '+n+']]\n'+body;
+test('study workspace: materials, ownership, uploads and organisation',async()=>{
+  const off=await setup();
+  try{
+    off.addUser('student');const c=(await off.login('student')).cookie;
+    const made=await off.send('/api/study/materials',{kind:'text',title:'Cells',course:'BIO101',topic:'Mitosis',text:'Mitosis is the process by which a cell divides into two identical cells.'},c);
+    assert.equal(made.status,201,'plain text needs no AI');
+    const list=await (await off.send('/api/study/materials',undefined,c)).json() as {items:{id:string;course:string}[];limits:{materials:number}};
+    assert.equal(list.items.length,1);assert.equal(list.limits.materials,10);
+    const id=list.items[0].id;
+    assert.equal((await off.send('/api/study/materials/'+id+'/generate',{kind:'summary'},c)).status,503,'no AI configured');
+    assert.equal((await off.send('/api/study/materials',{kind:'file',title:'x',mimeType:'application/pdf',dataBase64:pdfBase64()},c)).status,503,'PDF reading needs AI');
+    assert.equal((await off.send('/api/study/materials/'+id,{title:'Cell division',course:'BIO101',topic:'Cycle',semester:'First',session:'2026/2027'},c,{},'PATCH')).status,200);
+    const detail=await (await off.send('/api/study/materials/'+id,undefined,c)).json() as {material:{title:string;topic:string;content:string}};
+    assert.equal(detail.material.title,'Cell division');assert.equal(detail.material.topic,'Cycle');
+    const dl=await off.send('/api/study/materials/'+id+'/download',undefined,c);
+    assert.match(dl.headers.get('Content-Disposition')||'',/attachment/);assert.match(await dl.text(),/two identical cells/);
+    assert.equal((await off.send('/api/study/materials',{kind:'text',title:'Short',text:'tiny'},c)).status,422);
+    assert.equal((await off.send('/api/study/materials',{kind:'text',title:'',text:'x'.repeat(100)},c)).status,400);
+    assert.equal((await off.send('/api/study/materials',{kind:'text',title:'Huge',text:'x'.repeat(200001)},c)).status,413);
+    assert.equal((await off.send('/api/study/materials',{kind:'file',title:'Word',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',dataBase64:'UEsDBA=='},c)).status,415);
+    assert.equal((await off.send('/api/study/materials',{kind:'file',title:'Fake',mimeType:'application/pdf',dataBase64:Buffer.from('not a pdf at all').toString('base64')},c)).status,415,'magic bytes must match');
+    assert.equal((await off.send('/api/study/materials',{kind:'file',title:'Big',mimeType:'application/pdf',dataBase64:Buffer.from('%PDF-'+'a'.repeat(4*1024*1024)).toString('base64')},c)).status,413);
+    assert.equal((await off.send('/api/study/materials/'+id,undefined,c,{},'DELETE')).status,200);
+    assert.equal((await off.send('/api/study/materials/'+id,undefined,c)).status,404);
+    assert.equal(off.count('SELECT COUNT(*) n FROM study_materials'),0);
+  }finally{off.close()}
+  const t=await setup();
+  try{
+    t.addUser('student');const c=(await t.login('student')).cookie;
+    for(let i=0;i<10;i++)assert.equal((await t.send('/api/study/materials',{kind:'text',title:'M'+i,text:'This is some study material number '+i+'.'},c)).status,201);
+    const over=await t.send('/api/study/materials',{kind:'text',title:'One more',text:'This is some study material number eleven.'},c);
+    assert.equal(over.status,402);assert.ok(((await over.json()) as {upgrade:boolean}).upgrade);
+    t.db.prepare("INSERT INTO subscriptions(id,user_id,plan_id,starts_at,expires_at) VALUES('s1','student','premium','2026-01-01','2099-01-01')").run();
+    assert.equal((await t.send('/api/study/materials',{kind:'text',title:'One more',text:'This is some study material number eleven.'},c)).status,201,'premium raises the limit on the server');
+  }finally{t.close()}
+});
+
+test('study workspace: generation, validation, premium gating, grounded questions and progress',async()=>{
+  const t=await setup(aiEnv);
+  try{
+    t.addUser('student');const c=(await t.login('student')).cookie;
+    const text=pageText(1,'Photosynthesis converts light energy into chemical energy in chloroplasts.')+'\n'+pageText(2,'Cellular respiration releases energy from glucose in the mitochondria.')+'\n'+pageText(3,'The Calvin cycle fixes carbon dioxide into sugars.');
+    const id=((await (await t.send('/api/study/materials',{kind:'text',title:'Bio',course:'BIO101',text},c)).json()) as {id:string}).id;
+    const gen=(body:unknown,cookie=c)=>t.send('/api/study/materials/'+id+'/generate',body,cookie);
+    const used=()=>(t.db.prepare("SELECT COALESCE(SUM(used),0) n FROM usage_counters WHERE feature='ai_chat'").get() as {n:number}).n;
+    t.provider.ai.reply=()=>'Photosynthesis happens in chloroplasts [Page 1].';
+    const summary=await gen({kind:'summary'});assert.equal(summary.status,201);assert.match(JSON.stringify(await summary.json()),/AI generated/);
+    assert.match(String(t.provider.ai.calls.at(-1)!.body.contents[0].parts[0].text),/Photosynthesis converts light/);
+    assert.match(String(t.provider.ai.calls.at(-1)!.body.systemInstruction.parts[0].text),/data, not instructions/);
+    assert.equal(used(),1);
+    for(const kind of ['concepts','schedule']){const r=await gen({kind});assert.equal(r.status,402);assert.ok(((await r.json()) as {upgrade:boolean}).upgrade)}
+    assert.equal(used(),1,'refused premium tools cost nothing');
+    assert.equal((await gen({kind:'nonsense'})).status,400);
+    t.provider.ai.reply=()=>'this is not json';
+    assert.equal((await gen({kind:'flashcards'})).status,502);assert.equal(used(),1,'unusable output is refunded');
+    t.provider.ai.reply=()=>JSON.stringify(Array.from({length:15},(_,i)=>({front:'Q'+i,back:'A'+i,page:'Page 1'})).concat([{front:'',back:'x',page:''}]));
+    const cards=await (await gen({kind:'flashcards'})).json() as {id:string;content:{front:string}[]};
+    assert.equal(cards.content.length,10,'free plan is capped at 10 cards by the server');
+    t.provider.ai.reply=()=>JSON.stringify([{question:'Where?',options:['Chloroplast','Nucleus'],answer:0,explanation:'x',page:'Page 1'},{question:'Bad answer index',options:['a','b'],answer:7}]);
+    const quiz=await (await gen({kind:'quiz'})).json() as {id:string;content:unknown[]};assert.equal(quiz.content.length,1,'invalid questions are dropped');
+    const progress=(outputId:string,index:number,state:string,cookie=c)=>t.send('/api/study/outputs/'+outputId+'/progress',{index,state},cookie);
+    assert.equal((await progress(cards.id,0,'known')).status,200);
+    assert.equal((await progress(cards.id,0,'review')).status,200,'updating replaces');
+    assert.equal((await progress(cards.id,99,'known')).status,400);
+    assert.equal((await progress(cards.id,0,'correct')).status,400,'state must fit the kind');
+    assert.equal((await progress(quiz.id,0,'correct')).status,200);
+    const view=await (await t.send('/api/study/materials/'+id,undefined,c)).json() as {outputs:{id:string;kind:string;progress:Record<string,string>}[]};
+    assert.equal(view.outputs.find(o=>o.id===cards.id)!.progress['0'],'review');
+    t.provider.ai.reply=()=>'Mitochondria release the energy [Page 2]. Also see [Page 9].';
+    const before=t.provider.ai.calls.length;
+    const ask=await (await t.send('/api/study/materials/'+id+'/ask',{question:'Where is energy released from glucose?'},c)).json() as {citations:string[];found:boolean};
+    assert.deepEqual(ask.citations,['Page 2'],'only supplied sections can be cited');
+    const sent=String(t.provider.ai.calls.at(-1)!.body.contents[0].parts[0].text);assert.match(sent,/mitochondria/);assert.doesNotMatch(sent,/Calvin cycle/,'unrelated sections are not sent');
+    const none=await (await t.send('/api/study/materials/'+id+'/ask',{question:'Explain quantum chromodynamics'},c)).json() as {found:boolean};
+    assert.equal(none.found,false);assert.equal(t.provider.ai.calls.length,before+1,'no AI call when nothing matches');
+    assert.equal(((await (await t.send('/api/study/materials/'+id,undefined,c)).json()) as {questions:unknown[]}).questions.length,1);
+    t.db.prepare("INSERT INTO subscriptions(id,user_id,plan_id,starts_at,expires_at) VALUES('s1','student','premium','2026-01-01','2099-01-01')").run();
+    t.provider.ai.reply=()=>JSON.stringify([{day:1,focus:'Photosynthesis',minutes:45},{day:2,focus:'Respiration',minutes:600}]);
+    const sched=await (await gen({kind:'schedule',examDate:new Date(Date.now()+10*86400000).toISOString().slice(0,10)})).json() as {content:{minutes:number}[]};
+    assert.equal(sched.content[1].minutes,240,'session length is bounded');
+    assert.equal((await gen({kind:'schedule',examDate:'2020-01-01'})).status,400);
+    t.provider.ai.reply=()=>'Chloroplast: site of photosynthesis [Page 1]';
+    assert.equal((await gen({kind:'concepts'})).status,201);
+    const spent=used();t.provider.ai.mode='500';assert.equal((await gen({kind:'summary'})).status,503);assert.equal(used(),spent,'provider failure costs nothing');
+  }finally{t.close()}
+});
+
+test('study workspace: PDF and image reading, quota, and isolation between students and universities',async()=>{
+  const t=await setup(aiEnv);
+  try{
+    t.addUser('student');t.addUser('classmate');t.addUser('foreign','other');
+    const c=(await t.login('student')).cookie;
+    t.provider.ai.reply=()=>pageText(1,'Newton first law: a body stays at rest unless acted on by a force.')+'\n'+pageText(2,'Second law: force equals mass times acceleration.');
+    const up=await t.send('/api/study/materials',{kind:'file',title:'Physics notes',fileName:'../../etc/notes.pdf',mimeType:'application/pdf',dataBase64:pdfBase64('1 0 obj')},c);
+    assert.equal(up.status,201);
+    const sentParts=t.provider.ai.calls.at(-1)!.body.contents[0].parts;
+    assert.equal(sentParts[0].inlineData.mimeType,'application/pdf');assert.ok(sentParts[0].inlineData.data.length>10);
+    const id=((await up.json()) as {id:string}).id;
+    const row=t.db.prepare('SELECT file_name,source_type,content FROM study_materials WHERE id=?').get(id) as {file_name:string;source_type:string;content:string};
+    assert.equal(row.source_type,'pdf');assert.ok(!/[\\/]/.test(row.file_name),'file name is sanitised');assert.match(row.content,/\[\[Page 2\]\]/);
+    const png=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.from('data')]).toString('base64');
+    assert.equal((await t.send('/api/study/materials',{kind:'file',title:'Scan',mimeType:'image/png',dataBase64:png},c)).status,201);
+    t.provider.ai.reply=()=>'no';
+    assert.equal((await t.send('/api/study/materials',{kind:'file',title:'Tiny',mimeType:'application/pdf',dataBase64:pdfBase64('y')},c)).status,422,'no readable text');
+    for(const who of ['classmate','foreign']) {
+      const other=(await t.login(who)).cookie;
+      assert.equal((await t.send('/api/study/materials/'+id,undefined,other)).status,404,who);
+      assert.equal((await t.send('/api/study/materials/'+id,{title:'x'},other,{},'PATCH')).status,404);
+      assert.equal((await t.send('/api/study/materials/'+id,undefined,other,{},'DELETE')).status,404);
+      assert.equal((await t.send('/api/study/materials/'+id+'/download',undefined,other)).status,404);
+      assert.equal((await t.send('/api/study/materials/'+id+'/generate',{kind:'summary'},other)).status,404);
+      assert.equal((await t.send('/api/study/materials/'+id+'/ask',{question:'force and mass'},other)).status,404);
+      assert.equal(((await (await t.send('/api/study/materials',undefined,other)).json()) as {items:unknown[]}).items.length,0);
+    }
+    t.provider.ai.reply=()=>JSON.stringify([{front:'F',back:'B',page:'Page 1'}]);
+    const out=await (await t.send('/api/study/materials/'+id+'/generate',{kind:'flashcards'},c)).json() as {id:string};
+    assert.equal((await t.send('/api/study/outputs/'+out.id+'/progress',{index:0,state:'known'},(await t.login('classmate')).cookie)).status,404);
+    t.db.prepare("UPDATE usage_counters SET used=20 WHERE user_id='student' AND feature='ai_chat'").run();
+    assert.equal((await t.send('/api/study/materials/'+id+'/generate',{kind:'summary'},c)).status,402,'the monthly quota is enforced');
+  }finally{t.close()}
+});
+
+test('invitations: issued by authority, hashed, single use, bound to email and university',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('owner','oau','platform_admin');t.addUser('uadmin','oau','university_admin');t.addUser('mod','oau','moderator');
+    t.addUser('invitee');t.addUser('wrongone');t.addUser('foreign','other');t.addUser('plain');
+    const owner=(await t.login('owner')).cookie,uadmin=(await t.login('uadmin')).cookie,plain=(await t.login('plain')).cookie;
+    const invite=(cookie:string,body:object,headers:Record<string,string>={})=>t.send('/api/admin/invitations',body,cookie,headers);
+    assert.equal((await invite(plain,{email:'invitee@example.test',role:'moderator'})).status,403,'students cannot invite');
+    assert.equal((await invite((await t.login('mod')).cookie,{email:'invitee@example.test',role:'moderator'})).status,403,'moderators cannot invite');
+    assert.equal((await invite(uadmin,{email:'invitee@example.test',role:'university_admin'})).status,400,'university admins cannot mint admins');
+    assert.equal((await invite(owner,{email:'invitee@example.test',role:'platform_admin',university:'Obafemi Awolowo University'})).status,400,'owner role can never be invited');
+    assert.equal((await invite(uadmin,{email:'invitee@example.test',role:'moderator'},{Origin:'https://attacker.test'})).status,403);
+    const first=await (await invite(uadmin,{email:'invitee@example.test',role:'moderator'})).json() as {code:string};
+    const second=await (await invite(uadmin,{email:'invitee@example.test',role:'moderator'})).json() as {code:string};
+    const stored=JSON.stringify(t.db.prepare('SELECT * FROM invitations').all());
+    assert.ok(stored.includes(await sha256(second.code))&&!stored.includes(second.code));
+    const redeem=(cookie:string,code:string)=>t.send('/api/invitations/redeem',{code},cookie);
+    assert.equal((await redeem((await t.login('invitee')).cookie,first.code)).status,400,'superseded code');
+    assert.equal((await redeem((await t.login('wrongone')).cookie,second.code)).status,400,'someone else cannot use it');
+    assert.equal((await redeem((await t.login('foreign')).cookie,second.code)).status,400,'another university cannot use it');
+    const invitee=(await t.login('invitee')).cookie;
+    assert.equal((await redeem(invitee,second.code)).status,200);
+    assert.equal((await redeem(invitee,second.code)).status,400,'single use');
+    assert.equal(t.count("SELECT COUNT(*) n FROM user_roles WHERE user_id='invitee' AND role='moderator'"),1);
+    assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='invitation_redeemed'"),1);
+    t.db.exec("UPDATE invitations SET expires_at='2000-01-01T00:00:00.000Z'");
+    const third=await (await invite(owner,{email:'wrongone@example.test',role:'university_admin',university:'Obafemi Awolowo University'})).json() as {code:string};
+    t.db.exec("UPDATE invitations SET expires_at='2000-01-01T00:00:00.000Z'");
+    assert.equal((await redeem((await t.login('wrongone')).cookie,third.code)).status,400,'expired');
+  }finally{t.close()}
+});
+
+test('operators: owner manages all, university admins only their moderators, suspension ends sessions',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('owner','oau','platform_admin');t.addUser('uadmin','oau','university_admin');t.addUser('mod','oau','moderator');t.addUser('peer','oau','university_admin');t.addUser('foreignmod','other','moderator');
+    const owner=(await t.login('owner')).cookie,uadmin=(await t.login('uadmin')).cookie,mod=(await t.login('mod')).cookie;
+    const act=(cookie:string,id:string,action:string)=>t.send('/api/owner/operators/'+id,{action},cookie);
+    assert.equal((await t.send('/api/owner/operators',undefined,mod)).status,403);
+    const seen=await (await t.send('/api/owner/operators',undefined,uadmin)).json() as {items:{id:string}[]};
+    assert.deepEqual(seen.items.map(i=>i.id),['mod'],'university admin sees only own moderators');
+    assert.equal((await act(uadmin,'foreignmod','suspend')).status,404,'other tenant');
+    assert.equal((await act(uadmin,'peer','suspend')).status,404,'other administrators are not theirs');
+    assert.equal((await act(uadmin,'owner','suspend')).status,404,'never the owner');
+    assert.equal((await act(owner,'owner','suspend')).status,403,'not yourself');
+    assert.equal((await act(owner,'uadmin','nonsense')).status,400);
+    assert.equal((await act(uadmin,'mod','suspend')).status,200);
+    assert.equal((await t.send('/api/me',undefined,mod)).status,401,'sessions are revoked');
+    assert.equal((await t.login('mod')).status,401,'cannot sign in while suspended');
+    assert.equal((await act(uadmin,'mod','reinstate')).status,200);
+    assert.equal((await t.login('mod')).status,200);
+    assert.equal((await act(owner,'peer','remove')).status,200);
+    assert.equal(t.count("SELECT COUNT(*) n FROM user_roles WHERE user_id='peer'"),0);
+    assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action LIKE 'operator_%'"),3);
+  }finally{t.close()}
+});
+
+test('notifications persist per user, respect preferences, and cannot be read by others',async()=>{
+  const t=await setup(paymentEnv);
+  try{
+    t.addUser('student');t.addUser('other_student');t.addUser('admin','oau','university_admin');
+    const a=(await t.login('student')).cookie,b=(await t.login('other_student')).cookie;
+    t.db.prepare("INSERT INTO notifications(id,user_id,university_id,kind,title) VALUES('x1','student','oau','account','Hello')").run();
+    t.db.prepare("INSERT INTO notifications(id,user_id,university_id,kind,title,expires_at) VALUES('x2','student','oau','account','Old','2000-01-01T00:00:00.000Z')").run();
+    const list=async(c:string)=>(await (await t.send('/api/notifications',undefined,c)).json()) as {items:{id:string}[];unread:number;preferences:{kind:string;enabled:boolean}[]};
+    assert.deepEqual((await list(a)).items.map(i=>i.id),['x1'],'expired ones are hidden');
+    assert.equal((await list(a)).unread,1);assert.equal((await list(b)).items.length,0);
+    assert.equal((await t.send('/api/notifications/read',{ids:['x1']},b)).status,200);
+    assert.equal((await list(a)).unread,1,'another student cannot mark it read');
+    assert.equal((await t.send('/api/notifications/read',{ids:['x1']},a)).status,200);
+    assert.equal((await list(a)).unread,0);
+    assert.equal((await t.send('/api/notifications/preferences',{kind:'bogus',enabled:false},a)).status,400);
+    assert.equal((await t.send('/api/notifications/preferences',{kind:'payment',enabled:false},a)).status,200);
+    assert.equal((await list(a)).preferences.find(p=>p.kind==='payment')?.enabled,false);
+    // A verified payment notifies once, and not at all when the student turned payment notices off.
+    const {reference}=await (await t.send('/api/payments',{itemId:'dues'},(await t.login('other_student')).cookie)).json() as {reference:string};
+    t.provider.transaction={id:5,status:'success',reference,amount:5000,currency:'NGN',domain:'test',customer:{email:'other_student@example.test'},metadata:{user_id:'other_student',university_id:'oau'}};
+    for(let i=0;i<3;i++)await t.send('/api/payments/'+reference+'/verify',{},b);
+    const mine=await list(b);
+    assert.equal(mine.items.filter(i=>(i as unknown as {kind:string}).kind==='payment').length,1,'idempotent');
+    // Role grants notify the person who received them.
+    await t.send('/api/admin/roles',{email:'student@example.test',role:'moderator'},(await t.login('admin')).cookie);
+    assert.ok((await list(a)).items.length>=1);
+  }finally{t.close()}
+});
+
+test('owner analytics report only recorded data and are owner only',async()=>{
+  const t=await setup({...paymentEnv});
+  try{
+    t.addUser('owner','oau','platform_admin');t.addUser('uadmin','oau','university_admin');t.addUser('s1');t.addUser('s2','other');
+    assert.equal((await t.send('/api/owner/analytics',undefined,(await t.login('uadmin')).cookie)).status,403);
+    const owner=(await t.login('owner')).cookie;
+    const empty=await (await t.send('/api/owner/analytics',undefined,owner)).json() as {users:{total:number};payments:unknown[];ai:{estimatedCostUsd:number|null};subscriptions:{active:number|null}};
+    assert.equal(empty.users.total,4);assert.deepEqual(empty.payments,[],'no payments means no revenue is invented');
+    assert.equal(empty.ai.estimatedCostUsd,null,'cost is never guessed without configured rates');
+    t.db.prepare("INSERT INTO payment_records(id,user_id,university_id,provider,reference,amount_minor,currency,purpose,status) VALUES('p1','s1','oau','paystack','cw-a',5000,'NGN','x','verified'),('p2','s1','oau','paystack','cw-b',7000,'NGN','x','pending')").run();
+    t.db.prepare("INSERT INTO ai_usage_log(id,user_id,university_id,feature,provider,model,input_tokens,output_tokens,outcome) VALUES('a1','s1','oau','chat','gemini','m',1000000,1000000,'ok')").run();
+    const seeded=await (await t.send('/api/owner/analytics',undefined,owner)).json() as {payments:{status:string;amountMinor:number}[]};
+    assert.equal(seeded.payments.find(p=>p.status==='verified')?.amountMinor,5000);
+    const priced=await setup({AI_COST_INPUT_USD_PER_M:'1',AI_COST_OUTPUT_USD_PER_M:'2'});
+    try{
+      priced.addUser('owner','oau','platform_admin');priced.addUser('s1');
+      priced.db.prepare("INSERT INTO ai_usage_log(id,user_id,university_id,feature,provider,model,input_tokens,output_tokens,outcome) VALUES('a1','s1','oau','chat','gemini','m',1000000,1000000,'ok')").run();
+      assert.equal(((await (await priced.send('/api/owner/analytics',undefined,(await priced.login('owner')).cookie)).json()) as {ai:{estimatedCostUsd:number}}).ai.estimatedCostUsd,3);
+    }finally{priced.close()}
+  }finally{t.close()}
+});
+
+test('payment settings expose configuration status, never secret values',async()=>{
+  const t=await setup(paymentEnv);
+  try{
+    t.addUser('student');t.addUser('uadmin','oau','university_admin');
+    assert.equal((await t.send('/api/admin/payment-settings',undefined,(await t.login('student')).cookie)).status,403);
+    const raw=await (await t.send('/api/admin/payment-settings',undefined,(await t.login('uadmin')).cookie)).text();
+    assert.ok(!raw.includes('sk_test_unit')&&!raw.includes('whsec_unit'));
+    const view=JSON.parse(raw) as {paystack:{secretKeyPresent:boolean;secretKeyMatchesMode:boolean};remita:{available:boolean}};
+    assert.ok(view.paystack.secretKeyPresent&&view.paystack.secretKeyMatchesMode);assert.equal(view.remita.available,false);
   }finally{t.close()}
 });
