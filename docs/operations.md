@@ -79,7 +79,7 @@ The Worker exists in two forms that are always generated from each other's sourc
 | File | What it is | Use it for |
 | --- | --- | --- |
 | `worker/index.ts` | Maintained TypeScript source (imports `shared.ts`, `payments.ts` and others) | `npx wrangler deploy --config worker/wrangler.jsonc` (default, `main` is `index.ts`) and all development |
-| `worker/index.js` | Generated, single self contained ES module with no imports | Dashboard upload or Quick Edit, or `wrangler deploy` with `"main": "index.js"` |
+| `worker/index.js` | Generated, single self contained ES module with no imports | Dashboard upload or Quick Edit, or `npx wrangler deploy worker/index.js --config worker/wrangler.jsonc` (dry run tested) |
 
 Regenerate with `npm run build:worker`. `npm run check:worker` and the test suite fail if `index.js` is out of date, and `npm run test:js` runs the release tests against `index.js` itself. Do not edit `index.js` by hand.
 
@@ -215,3 +215,44 @@ The reference URL `https://campus-waymark.pages.dev` is not proof of an active d
 ## Current deployment record
 
 Last recorded production state (before this release): migrations 0001–0005 baselined, OAU the only tenant, no accounts or published catalog. This release (migrations 0006 and 0007, recovery, Paystack, owner claim, sync) has been tested locally only and has not been applied or deployed to production. Email delivery and live payments are not configured or tested.
+
+## Study Workspace
+
+Needs `GEMINI_API_KEY` and `GEMINI_MODEL` for anything AI based. Without them students can still store, organise, view, download and delete text materials.
+
+* Limits: free plan 10 materials, 10 flashcards and 5 quiz questions per generation; premium 100 materials, 20 flashcards and 15 questions, plus key concepts and revision schedules. Limits live in `limitsFor` in `worker/study.ts` and plan quotas in the `plans` table. Every AI action (reading a PDF or image, generating, asking) uses one request from the shared monthly quota, and a failed call is refunded.
+* Uploads: PDF, PNG, JPEG or WebP up to 4 MB, checked by file signature. The file is sent to Gemini once to extract text, then discarded. Only text (up to 200,000 characters) is stored in D1. Adding object storage (R2) would be needed to keep originals.
+* Material is treated as data. Questions send only the best matching sections to the model, and only labels that were actually sent are accepted as citations.
+* Apply migration `0010_study_workspace.sql` before deploying.
+
+## Campus navigation
+
+No coordinates are bundled. Campus locations are created by administrators in **Profile & settings → University operations → Campus map**, each with a source and a verified flag. Unverified places are labelled as such on the map. Enter OAU data only from a survey, official map or your own on site GPS readings, and set the campus centre the same way.
+
+Providers are configured with plain variables in `worker/wrangler.jsonc` (none are secrets):
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `MAP_TILE_URL` | tile template with `{z}/{x}/{y}` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` |
+| `MAP_TILE_ATTRIBUTION` | credit shown on the map | OpenStreetMap contributors |
+| `MAP_ROUTING_URL` | OSRM compatible walking profile base URL | `https://routing.openstreetmap.de/routed-foot` |
+| `MAP_ROUTING_PROVIDER` | `osrm`, or `none` to switch routing off | `osrm` |
+
+Cost and quota: both defaults are free community services with usage policies and no guarantees. OpenStreetMap's tile servers are not meant for heavy production traffic, and the public routing server is shared infrastructure. Before real launch, point `MAP_TILE_URL` at a paid or self hosted tile provider (any XYZ tile service, using its own key in the URL if it needs one) and `MAP_ROUTING_URL` at a hosted or self run OSRM. Keys placed in a tile URL are visible to browsers, so use a provider's domain restricted public key, never a secret key. If routing fails or is off, students get a clearly labelled straight line estimate instead of a fake route. Student coordinates are sent only to the Worker to calculate a route and are not stored.
+
+Google Maps is not used.
+
+
+## Operators, invitations, notifications and analytics
+
+Applies after migration `0011_invitations_notification_prefs.sql`.
+
+* **Invite an operator.** Profile & settings, Administrators and moderators, Invite. The person needs a verified account with that email in the same university. The code is shown once and expires in 7 days. Send it through a trusted channel. They enter it under Accept an invitation. Creating a new invitation for the same person and role cancels the previous one.
+* **Suspend or remove.** The same screen. Suspending ends the person's sessions immediately and blocks sign in until reinstated. Removing deletes their operator roles but keeps the account. Owners are never listed or changeable here, and nobody can change their own access.
+* **Notifications.** Students see them in the Action centre and can mute types. Muted types are never created.
+* **Analytics (owner only).** Aggregates of stored data. To get an AI cost estimate set `AI_COST_INPUT_USD_PER_M` and `AI_COST_OUTPUT_USD_PER_M` as plain vars in `worker/wrangler.jsonc`, using the current prices for your Gemini model. Without them the screen says so rather than guessing. Revenue shown is the gross amount of verified payments as recorded, before provider fees and refunds not yet reconciled.
+* **Payment settings.** Shows whether each setting is present. Change them with `wrangler secret put` or in `wrangler.jsonc`, never in the app.
+
+## Migration numbering
+
+There are two files numbered `0007` (`0007_university_maps.sql` and `0007_workspace_revision.sql`). Wrangler records migrations by file name, so both apply, in name order. Do not rename either: on a database that already applied one, a rename would run its `ALTER TABLE` again and fail. Run `npx wrangler d1 migrations list campus-waymark --remote --config worker/wrangler.jsonc` first and apply only what is listed.
