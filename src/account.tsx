@@ -14,13 +14,13 @@ export const paymentReturn=(()=>{
   return reference&&/^cw-[\w-]{1,64}$/.test(reference)?{reference,action:cancel?'cancel':'verify'}:null;
 })();
 
-async function api<T>(url:string,body?:unknown):Promise<T> {
+export async function api<T>(url:string,body?:unknown):Promise<T> {
   const response=await fetch(url,{credentials:'include',...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
   const data=await response.json() as T&{error?:string};
   if(!response.ok)throw Error(data.error||'Request failed.');
   return data;
 }
-function useTask() {
+export function useTask() {
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(''),[error,setError]=useState('');
   const run=async(task:()=>Promise<string>)=>{setBusy(true);setMessage('');setError('');try{setMessage(await task())}catch(e){setError(e instanceof Error?e.message:'Request failed.')}finally{setBusy(false)}};
   const status=<>{message&&<div className="notice" role="status">{message}</div>}{error&&<div className="notice" role="alert">{error}</div>}</>;

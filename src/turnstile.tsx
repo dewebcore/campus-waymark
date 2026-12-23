@@ -4,12 +4,12 @@ declare global { interface Window { turnstile?:TurnstileWidget } }
 export type TurnstileAction='login'|'register'|'manual-check'|'password-change'|'recover'|'owner-claim';
 const scriptUrl='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 
-function loadScript():Promise<void> {
+function loadScript(force:boolean):Promise<void> {
   if(window.turnstile)return Promise.resolve();
   return new Promise((resolve,reject)=>{
     let script=document.querySelector<HTMLScriptElement>('script[data-waymark-turnstile]');
     // A script that already failed can never recover; replace it so Retry really retries.
-    if(script?.dataset.failed){script.remove();script=null}
+    if(script&&(force||script.dataset.failed)){script.remove();script=null}
     if(!script){script=document.createElement('script');script.src=scriptUrl;script.async=true;script.defer=true;script.dataset.waymarkTurnstile='true';script.addEventListener('error',()=>{script!.dataset.failed='1'});document.head.appendChild(script)}
     const timer=window.setTimeout(()=>{script!.dataset.failed='1';reject(Error('timeout'))},12000);
     script.addEventListener('load',()=>{window.clearTimeout(timer);window.turnstile?resolve():reject(Error('missing'))});
@@ -32,7 +32,7 @@ export function TurnstileChallenge({apiBase,action,onToken}:{apiBase:string;acti
   useEffect(()=>{
     if(!siteKey||!host.current)return;
     let widgetId:string|undefined,alive=true;
-    loadScript().then(()=>{
+    loadScript(attempt>0).then(()=>{
       if(!alive||!host.current||!window.turnstile)return;
       widgetId=window.turnstile.render(host.current,{
         sitekey:siteKey,action,

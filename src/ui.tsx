@@ -7,8 +7,8 @@ export function useToasts() {
   const push=useCallback((text:string,kind:ToastKind='success')=>{
     const id=Date.now()+Math.random();
     setItems(list=>[...list.slice(-2),{id,kind,text}]);
-    // Errors stay until dismissed so they cannot be missed.
-    if(kind!=='error')window.setTimeout(()=>dismiss(id),5000);
+    // Errors stay longer than confirmations, but never indefinitely: a stuck toast can cover controls.
+    window.setTimeout(()=>dismiss(id),kind==='error'?10000:5000);
   },[dismiss]);
   const host=<div className="toasts" role="region" aria-label="Notifications">{items.map(item=>
     <div key={item.id} className={'toast '+item.kind} role={item.kind==='error'?'alert':'status'}><span>{item.text}</span><button type="button" className="text-button" onClick={()=>dismiss(item.id)} aria-label="Dismiss notification">✕</button></div>)}</div>;
