@@ -33,7 +33,7 @@ The browser planner remains usable while signed out. Signed-in workspace records
 
 ## Database and deployment
 
-The Worker uses the existing `campus-waymark-server` Worker and `campus-waymark` D1 database binding `DB`. Migrations 0001–0007 are additive. Before applying migrations in another environment, inspect its live schema and migration history and take a recovery point. Never reset the database. See [operations](docs/operations.md) and [architecture](docs/architecture.md).
+The Worker uses the existing `campus-waymark-server` Worker and `campus-waymark-db` D1 database binding `DB`. Migrations 0001–0007 are additive. Before applying migrations in another environment, inspect its live schema and migration history and take a recovery point. Never reset the database. See [operations](docs/operations.md) and [architecture](docs/architecture.md).
 
 Email delivery is not configured. Paystack credentials are not configured, so no payments are available, and Remita is not implemented. Institutional integrations and privileged OAU data are not assumed. Only sources explicitly marked as verified should be presented as independently verified university information.
 
