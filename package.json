@@ -10,7 +10,7 @@
     "build": "tsc -b && vite build --configLoader runner",
     "build:github-pages": "tsc -b && vite build --configLoader runner --base=/campus-waymark/",
     "typecheck": "tsc -b --pretty false",
-    "test": "node --experimental-strip-types --test tests/model.test.ts tests/deployment.test.ts tests/release.test.ts tests/worker-js.test.ts",
+    "test": "node --experimental-strip-types --test tests/model.test.ts tests/deployment.test.ts tests/release.test.ts tests/worker-js.test.ts tests/map.test.ts",
     "worker:dev": "npm run build && wrangler dev --config worker/wrangler.jsonc",
     "build:worker": "node scripts/build-worker.mjs",
     "check:worker": "node scripts/build-worker.mjs --check",
@@ -18,11 +18,13 @@
     "verify": "npm run typecheck && npm run build:worker && npm test && npm run test:js && npm run build && npm run build:github-pages"
   },
   "dependencies": {
+    "leaflet": "^1.9.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",
+    "@types/leaflet": "^1.9.12",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
