@@ -11,7 +11,8 @@ export interface Env {
   DB:Database; ASSETS?:Assets; TURNSTILE_SITE_KEY?:string; TURNSTILE_SECRET_KEY?:string;
   PAYSTACK_MODE?:string; PAYSTACK_SECRET_KEY?:string; PAYSTACK_WEBHOOK_SECRET?:string; PAYMENT_ITEMS?:string;
   EMAIL_RELAY_URL?:string; EMAIL_RELAY_TOKEN?:string;
-  OWNER_BOOTSTRAP_SECRET?:string; OWNER_EMAIL?:string; GEMINI_API_KEY?:string; GEMINI_MODEL?:string;
+  OWNER_BOOTSTRAP_SECRET?:string;
+  MAP_TILE_URL?:string; MAP_TILE_ATTRIBUTION?:string; MAP_ROUTING_PROVIDER?:string; MAP_ROUTING_URL?:string; OWNER_EMAIL?:string; AI_COST_INPUT_USD_PER_M?:string; AI_COST_OUTPUT_USD_PER_M?:string; GEMINI_API_KEY?:string; GEMINI_MODEL?:string;
 }
 export type UserRow = {id:string;email:string;name:string;faculty:string;department:string;level:string;university_id:string;university:string;workspace_data:string;workspace_rev?:number;roles?:string[]};
 // Cloudflare's production runtime rejects PBKDF2 above 100,000 iterations (local workerd does not).

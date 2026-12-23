@@ -1,7 +1,7 @@
 import type { Env } from './shared.ts';
 
 // Provider independent AI boundary. The application only ever talks to AiProvider.
-export type AiRequest={system:string;prompt:string;maxOutputTokens:number};
+export type AiRequest={system:string;prompt:string;maxOutputTokens:number;inline?:{mimeType:string;dataBase64:string}[];json?:boolean};
 export type AiResult={text:string;inputTokens:number;outputTokens:number};
 export type AiErrorKind='unavailable'|'rate_limited'|'blocked'|'failed';
 export class AiError extends Error {
@@ -19,7 +19,7 @@ export function geminiProvider(env:Env):AiProvider|null {
     let response:Response;
     try {
       response=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},
-        body:JSON.stringify({systemInstruction:{parts:[{text:request.system}]},contents:[{role:'user',parts:[{text:request.prompt}]}],generationConfig:{maxOutputTokens:request.maxOutputTokens}}),signal:AbortSignal.timeout(25000)});
+        body:JSON.stringify({systemInstruction:{parts:[{text:request.system}]},contents:[{role:'user',parts:[...(request.inline||[]).map(i=>({inlineData:{mimeType:i.mimeType,data:i.dataBase64}})),{text:request.prompt}]}],generationConfig:{maxOutputTokens:request.maxOutputTokens,...(request.json?{responseMimeType:'application/json'}:{})}}),signal:AbortSignal.timeout(request.inline?.length?55000:25000)});
     } catch {throw new AiError('unavailable')}
     if(response.status===429)throw new AiError('rate_limited');
     if(!response.ok)throw new AiError('failed');

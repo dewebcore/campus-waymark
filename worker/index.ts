@@ -1,9 +1,12 @@
 import type { CatalogRecord } from '../src/catalog';
 import { clearFailures, failureCount, recordFailure, audit, base64url, checkPassword, hasRole, json, makePassword, now, rateAllowed, readBody, sha256, text, verifyTurnstile, type Env, type UserRow } from './shared.ts';
+import { notify, operationsRoute } from './operations.ts';
 import { claimOwner } from './bootstrap.ts';
 import { emailConfigured, recoveryAccountRoute, recoveryPublicRoute, type Defer } from './recovery.ts';
+import { campusAdminRoute, campusPublicRoute } from './campus.ts';
 import { paymentRoute, paystackWebhook } from './payments.ts';
 import { entitlementRoute } from './entitlements.ts';
+import { studyRoute } from './study.ts';
 
 type Area = 'academic' | 'finance' | 'campus' | 'onboarding' | 'community' | 'opportunities' | 'announcements' | 'actions';
 type Entry = { id:string; area:Area; title:string; detail:string; date:string; category:string; status:string; amount:number; source:string; [key:string]:unknown };
@@ -114,8 +117,10 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   }
   if(!validOrigin(request,url))return json({error:'Cross-site request rejected'},403);
   // Sensitive writes must prove a browser origin.
-  if(request.method!=='GET'&&/^\/api\/(auth\/recovery|auth\/email|bootstrap|payments|admin)(\/|$)/.test(url.pathname)&&!request.headers.get('Origin'))return json({error:'Cross-site request rejected'},403);
+  if(request.method!=='GET'&&/^\/api\/(auth\/recovery|auth\/email|bootstrap|payments|admin|notifications|invitations|owner)(\/|$)/.test(url.pathname)&&!request.headers.get('Origin'))return json({error:'Cross-site request rejected'},403);
   if(url.pathname==='/api/bootstrap/claim'&&request.method==='POST')return claimOwner(request,env);
+  const campusPublic=await campusPublicRoute(request,env,url);
+  if(campusPublic)return campusPublic;
   const publicRecovery=await recoveryPublicRoute(request,env,url,defer);
   if(publicRecovery)return publicRecovery;
   if(url.pathname==='/api/auth/register'&&request.method==='POST') {
@@ -182,7 +187,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   const user=await currentUser(request,env);
   if(!user)return json({error:'Sign in required.'},401);
   if(url.pathname==='/api/me'&&request.method==='GET')return json({user:safeUser(user)});
-  const extra=await recoveryAccountRoute(request,env,url,user)||await paymentRoute(request,env,url,user)||await entitlementRoute(request,env,url,user);
+  const extra=await recoveryAccountRoute(request,env,url,user)||await campusAdminRoute(request,env,url,user)||await paymentRoute(request,env,url,user)||await entitlementRoute(request,env,url,user)||await studyRoute(request,env,url,user)||await operationsRoute(request,env,url,user);
   if(extra)return extra;
   if(url.pathname==='/api/admin/verification'&&request.method==='GET') {
     if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);
@@ -209,6 +214,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
       env.DB.prepare("UPDATE manual_verification_requests SET status=?,reviewed_by=?,reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),review_note=? WHERE id=? AND status='pending'").bind(status,user.id,note,verificationMatch[1]),
       env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),requestRow.university_id,user.id,'student_verification_'+status,'verification_request',verificationMatch[1],JSON.stringify({userId:requestRow.user_id,note}))
     ]);
+    await notify(env,requestRow.user_id,requestRow.university_id,'account','verification:'+verificationMatch[1],status==='approved'?'Your student verification was approved':'Your student verification was not approved',status==='approved'?'You can now use your university workspace.':'See the note from your university administrator.');
     return json({ok:true,status});
   }
   if(url.pathname==='/api/admin/reports'&&request.method==='GET') {
@@ -256,6 +262,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     const target=await env.DB.prepare("SELECT id FROM users WHERE email=? AND university_id=? AND status='active' AND verification_status='verified'").bind(email,tenant.id).first<{id:string}>();if(!target)return json({error:'Verified account not found in this university.'},404);
     await env.DB.prepare('INSERT INTO user_roles(user_id,university_id,role,granted_by) VALUES(?,?,?,?) ON CONFLICT(user_id,university_id,role) DO NOTHING').bind(target.id,tenant.id,role,user.id).run();
     await env.DB.prepare('INSERT INTO audit_logs(id,university_id,actor_id,action,target_type,target_id,details) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),tenant.id,user.id,'operator_role_granted','user',target.id,JSON.stringify({role})).run();
+    await notify(env,target.id,tenant.id,'invitation','role:'+role,'You were given the '+role.replace('_',' ')+' role','Reload the app to see your new permissions.');
     return json({ok:true,role});
   }
   if(url.pathname==='/api/admin/catalog'&&request.method==='GET') {

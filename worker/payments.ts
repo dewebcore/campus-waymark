@@ -1,4 +1,5 @@
 import { cancelSubscription, grantSubscription } from './entitlements.ts';
+import { notify } from './operations.ts';
 import { audit, hasRole, json, now, rateAllowed, readBody, readLimited, safeEqual, text, type Env, type UserRow } from './shared.ts';
 
 export type ProviderName='paystack'|'remita';
@@ -92,7 +93,9 @@ async function settle(env:Env,row:PaymentRow,provider:PaymentProvider) {
     const item=paymentItems(env).find(i=>i.id===row.item_id&&i.universityId===row.university_id);
     if(status==='verified'&&item?.grant)await grantSubscription(env,row.id,row.user_id,item.grant.plan,item.grant.days);
     if(status==='refunded')await cancelSubscription(env,row.id);
+    await notify(env,row.user_id,row.university_id,item?.grant&&status==='verified'?'premium':'payment','payment:'+row.id+':'+status,status==='verified'?(item?.grant?'Premium is active':'Payment confirmed'):'Payment refunded',row.purpose+(status==='verified'&&item?.grant?'. Your higher limits apply now.':''),{type:'payment',id:row.reference});
   }
+  if(status==='failed'&&row.status!=='failed')await notify(env,row.user_id,row.university_id,'payment','payment:'+row.id+':failed','Payment was not completed',row.purpose+'. You can try again from Finance.',{type:'payment',id:row.reference});
   return {status,mismatch:mismatch.length>0,providerStatus:tx.status};
 }
 const view=(row:PaymentRow)=>({reference:row.reference,purpose:row.purpose,amountMinor:row.amount_minor,currency:row.currency,status:row.status,createdAt:row.created_at});
