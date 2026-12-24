@@ -62,7 +62,7 @@ function addCors(request:Request,url:URL,response:Response) {
   const headers=new Headers(response.headers);
   headers.set('Access-Control-Allow-Origin',origin);
   headers.set('Access-Control-Allow-Credentials','true');
-  headers.set('Access-Control-Allow-Methods','GET, POST, PUT, PATCH, OPTIONS');
+  headers.set('Access-Control-Allow-Methods','GET, POST, PUT, PATCH, DELETE, OPTIONS');
   headers.set('Access-Control-Allow-Headers','Content-Type');
   headers.set('Access-Control-Max-Age','600');
   headers.append('Vary','Origin');
@@ -78,12 +78,13 @@ function validEntry(value:unknown):value is Entry {
     typeof item.amount==='number'&&Number.isFinite(item.amount)&&item.amount>=0&&item.amount<=1e12&&
     typeof item.source==='string'&&item.source.length<=2000;
 }
+declare const __BUILD_ID__:string|undefined;
 async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Response> {
   // Server-to-server: authenticated by signature, not by Origin or cookies.
   if(url.pathname==='/api/payments/webhook/paystack'&&request.method==='POST')return paystackWebhook(request,env);
   if(url.pathname==='/api/status'&&request.method==='GET') {
     const result=await env.DB.prepare('SELECT 1 AS ready').all<{ready:number}>();
-    return json({service:'Campus Waymark',database:result.results[0]?.ready===1});
+    return json({service:'Campus Waymark',database:result.results[0]?.ready===1,build:typeof __BUILD_ID__==='string'?__BUILD_ID__:'dev'});
   }
   if(url.pathname==='/api/config'&&request.method==='GET')return json({turnstileSiteKey:env.TURNSTILE_SITE_KEY||'',emailRecovery:emailConfigured(env)});
   if(url.pathname==='/api/universities'&&request.method==='GET') {
@@ -117,7 +118,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
   }
   if(!validOrigin(request,url))return json({error:'Cross-site request rejected'},403);
   // Sensitive writes must prove a browser origin.
-  if(request.method!=='GET'&&/^\/api\/(auth\/recovery|auth\/email|bootstrap|payments|admin|notifications|invitations|owner)(\/|$)/.test(url.pathname)&&!request.headers.get('Origin'))return json({error:'Cross-site request rejected'},403);
+  if(request.method!=='GET'&&request.method!=='HEAD'&&!request.headers.get('Origin'))return json({error:'Cross-site request rejected'},403);
   if(url.pathname==='/api/bootstrap/claim'&&request.method==='POST')return claimOwner(request,env);
   const campusPublic=await campusPublicRoute(request,env,url);
   if(campusPublic)return campusPublic;

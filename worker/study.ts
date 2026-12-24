@@ -1,5 +1,5 @@
 import { aiProvider, AiError, type AiProvider } from './ai.ts';
-import { currentPlan, release, reserve } from './entitlements.ts';
+import { currentPlan, release, reserve, platformCapReached } from './entitlements.ts';
 import { audit, json, now, rateAllowed, readLimited, text, type Env, type UserRow } from './shared.ts';
 
 export const kinds=['summary','notes','concepts','flashcards','quiz','schedule'] as const;
@@ -62,10 +62,11 @@ const system=['You are the Campus Waymark study assistant. You help a student st
   'You are not the university and must not present anything as official university information.'].join('\n');
 
 async function aiCall(env:Env,user:UserRow,provider:AiProvider,feature:string,run:()=>Promise<{text:string;inputTokens:number;outputTokens:number}>) {
+  if(await platformCapReached(env))return {error:json({error:'The assistant is at capacity for today. Try again tomorrow.'},503)};
   const plan=await currentPlan(env,user.id);
   if(!await reserve(env,user.id,'ai_chat',plan.ai_requests_per_month))return {error:json({error:'You have used this month\'s AI requests on the '+plan.name+' plan.',upgrade:!plan.premium},402)};
   const log=(outcome:string,i=0,o=0)=>env.DB.prepare('INSERT INTO ai_usage_log(id,user_id,university_id,feature,provider,model,input_tokens,output_tokens,outcome) VALUES(?,?,?,?,?,?,?,?,?)').bind(crypto.randomUUID(),user.id,user.university_id,feature,provider.name,provider.model,i,o,outcome).run();
-  try{const result=await run();await log('ok',result.inputTokens,result.outputTokens);return {result}}
+  try{const result=await run();await log('ok',result.inputTokens,result.outputTokens).catch(()=>console.error('ai_usage_log_failed'));return {result}}
   catch(error) {
     await release(env,user.id,'ai_chat');
     const kind=error instanceof AiError?error.kind:'failed';await log(kind);

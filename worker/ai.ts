@@ -23,12 +23,12 @@ export function geminiProvider(env:Env):AiProvider|null {
     } catch {throw new AiError('unavailable')}
     if(response.status===429)throw new AiError('rate_limited');
     if(!response.ok)throw new AiError('failed');
-    const data=await response.json() as {candidates?:{content?:{parts?:{text?:string;thought?:boolean}[]};finishReason?:string}[];promptFeedback?:{blockReason?:string};usageMetadata?:{promptTokenCount?:number;candidatesTokenCount?:number}};
+    const data=await response.json() as {candidates?:{content?:{parts?:{text?:string;thought?:boolean}[]};finishReason?:string}[];promptFeedback?:{blockReason?:string};usageMetadata?:{promptTokenCount?:number;candidatesTokenCount?:number;thoughtsTokenCount?:number}};
     if(data.promptFeedback?.blockReason)throw new AiError('blocked');
     const parts=data.candidates?.[0]?.content?.parts||[];
     const out=parts.filter(p=>!p.thought).map(p=>p.text||'').join('').trim();
     if(!out)throw new AiError('failed');
-    return {text:out,inputTokens:data.usageMetadata?.promptTokenCount||0,outputTokens:data.usageMetadata?.candidatesTokenCount||0};
+    return {text:out,inputTokens:data.usageMetadata?.promptTokenCount||0,outputTokens:(data.usageMetadata?.candidatesTokenCount||0)+(data.usageMetadata?.thoughtsTokenCount||0)};
   }};
 }
 export function aiProvider(env:Env):AiProvider|null {return geminiProvider(env)}
