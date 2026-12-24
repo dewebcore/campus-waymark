@@ -1,16 +1,23 @@
-const CACHE = 'waymark-shell-v2';
+const CACHE = 'waymark-shell-v3';
 const BASE = new URL(self.registration.scope).pathname;
 const PUBLIC_FILES = [BASE + 'icon.svg', BASE + 'manifest.webmanifest'];
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    await cache.addAll([BASE, ...PUBLIC_FILES]);
+    // Always revalidate: a stale copy from the HTTP cache would pin the old build.
+    const fresh = url => new Request(url, { cache: 'reload' });
+    await cache.addAll([BASE, ...PUBLIC_FILES].map(fresh));
     const shell = await cache.match(BASE);
     if (!shell) return;
     const html = await shell.text();
     const assets = [...html.matchAll(/(?:src|href)="([^"]*\/assets\/[^\"]+)"/g)]
       .map(match => new URL(match[1], self.location.origin).pathname);
-    await cache.addAll(assets);
+    await cache.addAll(assets.map(fresh));
+    // Drop assets from earlier builds so the cache does not grow with every release.
+    for (const request of await cache.keys()) {
+      const path = new URL(request.url).pathname;
+      if (path.startsWith(BASE + 'assets/') && !assets.includes(path)) await cache.delete(request);
+    }
   })());
 });
 self.addEventListener('activate', event => {
@@ -30,4 +37,7 @@ self.addEventListener('fetch', event => {
       return response;
     }));
   }
+});
+self.addEventListener('message', event => {
+  if (event.data === 'skip-waiting') self.skipWaiting();
 });
