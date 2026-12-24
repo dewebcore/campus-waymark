@@ -49,7 +49,7 @@ test('catalog returns database results and applies selected filters', async () =
 });
 test('status reports database readiness and assets are delegated', async () => {
   const env = {DB:{prepare(){return {async all(){return {results:[{ready:1}]}}}}},ASSETS:{fetch:async()=>new Response('shell')}};
-  assert.deepEqual(await (await worker.fetch(new Request('https://example.test/api/status'),env as never)).json(),{service:'Campus Waymark',database:true});
+  assert.deepEqual(await (await worker.fetch(new Request('https://example.test/api/status'),env as never)).json(),{service:'Campus Waymark',database:true,build:'dev'});
   assert.equal(await (await worker.fetch(new Request('https://example.test/'),env as never)).text(),'shell');
   const preview=await worker.fetch(new Request('https://example.test/'),{DB:env.DB} as never);
   assert.equal(preview.status,200);

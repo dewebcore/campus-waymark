@@ -29,7 +29,7 @@ async function setup(extra:Record<string,string>={}) {
     },
     TURNSTILE_SECRET_KEY:'test-turnstile',...extra
   };
-  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[],ai:{mode:'ok',reply:null as null|((body:any)=>string),calls:[] as {url:string;key:string|null;body:any}[]},turnstileDown:false,routeMode:'ok',routed:[] as string[],hostname:'campus-waymark.pages.dev',used:new Set<string>()};
+  const provider={transaction:{} as Record<string,unknown>,down:false,mail:[] as {to:string;text:string}[],ai:{mode:'ok',thoughts:0,reply:null as null|((body:any)=>string),calls:[] as {url:string;key:string|null;body:any}[]},turnstileDown:false,routeMode:'ok',routed:[] as string[],hostname:'campus-waymark.pages.dev',used:new Set<string>()};
   const original=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
     const url=String(input),body=init?.body?JSON.parse(String(init.body)):{};
@@ -47,7 +47,7 @@ async function setup(extra:Record<string,string>={}) {
       if(provider.ai.mode==='500')return new Response('{}',{status:500});
       if(provider.ai.mode==='blocked')return Response.json({promptFeedback:{blockReason:'SAFETY'}});
       const scripted=provider.ai.reply?provider.ai.reply(body):'Mitosis is cell division.';
-      return Response.json({candidates:[{content:{parts:[{text:'thinking',thought:true},{text:scripted}]}}],usageMetadata:{promptTokenCount:30,candidatesTokenCount:9}});
+      return Response.json({candidates:[{content:{parts:[{text:'thinking',thought:true},{text:scripted}]}}],usageMetadata:{promptTokenCount:30,candidatesTokenCount:9,thoughtsTokenCount:provider.ai.thoughts||0}});
     }
     if(url==='https://relay.test/send'){provider.mail.push(body);return Response.json({})}
     if(url.startsWith('https://routing.openstreetmap.de/routed-foot/route/v1/foot/')) {
@@ -137,14 +137,14 @@ test('owner provisioning: pinned email, one time secret, server side role, rotat
   const roles=(t:Awaited<ReturnType<typeof setup>>)=>t.count("SELECT COUNT(*) n FROM user_roles WHERE role='platform_admin'");
   for(const env of [{},{OWNER_EMAIL:'owner@example.test'},{OWNER_BOOTSTRAP_SECRET:secret}] as Record<string,string>[]) {
     const closed=await setup(env);
-    try{assert.equal((await claim(closed,'owner@example.test')).status,403,JSON.stringify(Object.keys(env)));assert.equal(roles(closed),0)}finally{closed.close()}
+    try{assert.equal((await claim(closed,'owner@example.test')).status,503,JSON.stringify(Object.keys(env)));assert.equal(roles(closed),0)}finally{closed.close()}
   }
   const t=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_EMAIL:'Owner@Example.test'});
   try{
     t.addUser('intruder');
     assert.equal((await claim(t,'intruder@example.test')).status,403,'only the pinned email');
     assert.equal((await claim(t,'owner@example.test','wrong-value-wrong-value-wrong-value-00')).status,403);
-    assert.equal((await claim(t,'owner@example.test',secret,'short')).status,403);
+    assert.equal((await claim(t,'owner@example.test',secret,'short')).status,400,'too short is explained, not hidden');
     assert.equal((await claim(t,'owner@example.test',secret,ownerPassword,'login')).status,403,'wrong Turnstile action');
     assert.equal(roles(t),0);
     assert.equal((await claim(t,'owner@example.test')).status,200,'creates the account itself');
@@ -727,5 +727,120 @@ test('payment settings expose configuration status, never secret values',async()
     assert.ok(!raw.includes('sk_test_unit')&&!raw.includes('whsec_unit'));
     const view=JSON.parse(raw) as {paystack:{secretKeyPresent:boolean;secretKeyMatchesMode:boolean};remita:{available:boolean}};
     assert.ok(view.paystack.secretKeyPresent&&view.paystack.secretKeyMatchesMode);assert.equal(view.remita.available,false);
+  }finally{t.close()}
+});
+
+test('owner bootstrap adopts a hand assigned administrator without changing it',async()=>{
+  const secret='test-only-bootstrap-value-000000000000',password2='existing owner password';
+  const claim=(t:Awaited<ReturnType<typeof setup>>,email:string,pass:string,value=secret)=>t.send('/api/bootstrap/claim',{secret:value,email,password:pass,turnstileToken:'owner-claim'});
+  const t=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_EMAIL:'owner@example.test'});
+  try{
+    // The state after a manual role assignment: an administrator exists, no claim row does.
+    const hash=await makePassword(password2);
+    t.db.prepare('INSERT INTO users(id,email,password_hash,name,university_id,verification_status) VALUES(?,?,?,?,?,?)').run('owner','owner@example.test',hash,'Owner','oau','verified');
+    t.db.prepare("INSERT INTO user_roles(user_id,university_id,role) VALUES('owner',NULL,'platform_admin')").run();
+    const cookie=(await (async()=>{const r=await t.send('/api/auth/login',{email:'owner@example.test',password:password2});return (r.headers.get('set-cookie')||'').split(';')[0]})());
+    assert.equal((await claim(t,'owner@example.test','not the right password')).status,403,'the account password must match');
+    assert.equal(t.count('SELECT COUNT(*) n FROM owner_claim'),0);
+    assert.equal((await claim(t,'owner@example.test',password2)).status,200);
+    assert.equal(t.count('SELECT COUNT(*) n FROM owner_claim'),1);
+    assert.equal(t.count("SELECT COUNT(*) n FROM user_roles WHERE role='platform_admin'"),1,'roles untouched');
+    assert.equal((t.db.prepare("SELECT password_hash h FROM users WHERE id='owner'").get() as {h:string}).h,hash,'password untouched');
+    assert.equal((await t.send('/api/me',undefined,cookie)).status,200,'existing session survives');
+    assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='owner_adopted'"),1);
+    assert.equal((await claim(t,'owner@example.test',password2)).status,403,'the same secret cannot be reused');
+    // After adoption a rotated secret recovers the account as usual.
+    t.env.OWNER_BOOTSTRAP_SECRET='test-only-rotated-value-111111111111111';
+    assert.equal((await claim(t,'owner@example.test','a brand new owner password',t.env.OWNER_BOOTSTRAP_SECRET)).status,200);
+    assert.equal(t.count("SELECT COUNT(*) n FROM audit_logs WHERE action='owner_recovered'"),1);
+  }finally{t.close()}
+  // Two administrators already exist: nothing can be adopted.
+  const crowded=await setup({OWNER_BOOTSTRAP_SECRET:secret,OWNER_EMAIL:'owner@example.test'});
+  try{
+    crowded.addUser('owner','oau','platform_admin');crowded.addUser('other','oau','platform_admin');
+    assert.equal((await claim(crowded,'owner@example.test',password)).status,403);
+    assert.equal(crowded.count('SELECT COUNT(*) n FROM owner_claim'),0);
+  }finally{crowded.close()}
+});
+
+test('AI: thinking tokens are counted, the platform daily cap holds, and quotas survive concurrency',async()=>{
+  const t=await setup({GEMINI_API_KEY:'test-key',GEMINI_MODEL:'test-model',AI_DAILY_REQUEST_CAP:'3'});
+  try{
+    t.addUser('student');const cookie=(await t.login('student')).cookie;
+    t.provider.ai.thoughts=7;
+    const ask=()=>t.send('/api/ai/ask',{question:'How do I register for courses?'},cookie);
+    assert.equal((await ask()).status,200);
+    const logged=t.db.prepare("SELECT input_tokens i,output_tokens o FROM ai_usage_log").get() as {i:number;o:number};
+    assert.deepEqual([logged.i,logged.o],[30,16],'thinking tokens are billed as output');
+    await ask();await ask();
+    assert.equal((await ask()).status,503,'platform cap reached');
+    assert.equal(t.count("SELECT COALESCE(SUM(used),0) n FROM usage_counters"),3);
+  }finally{t.close()}
+  const q=await setup({GEMINI_API_KEY:'test-key',GEMINI_MODEL:'test-model'});
+  try{
+    q.addUser('student');
+    const {reserve}=await import('../worker/entitlements.ts');
+    const results=await Promise.all(Array.from({length:40},()=>reserve(q.env as never,'student','ai_chat',20)));
+    assert.equal(results.filter(Boolean).length,20,'exactly the free limit is granted under concurrency');
+  }finally{q.close()}
+});
+
+test('CORS allows DELETE for the frontends, and every browser write must carry an allowed Origin',async()=>{
+  const t=await setup();
+  try{
+    const preflight=await worker.fetch(new Request('https://api.test/api/study/materials/x',{method:'OPTIONS',headers:{Origin:'https://campus-waymark.pages.dev','Access-Control-Request-Method':'DELETE'}}),t.env as never);
+    assert.match(preflight.headers.get('Access-Control-Allow-Methods')||'',/DELETE/);
+    assert.equal(preflight.headers.get('Vary'),'Origin');
+    const noOrigin=await worker.fetch(new Request('https://api.test/api/workspace',{method:'PUT',body:'{}'}),t.env as never);
+    assert.equal(noOrigin.status,403,'a write with no Origin is refused even before authentication');
+    const evil=await worker.fetch(new Request('https://api.test/api/communities',{method:'POST',headers:{Origin:'https://evil.example'},body:'{}'}),t.env as never);
+    assert.equal(evil.status,403);
+    const hostile=await worker.fetch(new Request('https://api.test/api/status',{headers:{Origin:'https://evil.example'}}),t.env as never);
+    assert.equal(hostile.headers.get('Access-Control-Allow-Origin'),null,'no CORS grant for unknown origins');
+  }finally{t.close()}
+});
+
+test('admin routes: role matrix and tenant isolation hold for every state change',async()=>{
+  const t=await setup();
+  try{
+    t.addUser('student');t.addUser('mod','oau','moderator');t.addUser('uadmin','oau','university_admin');t.addUser('owner','oau','platform_admin');
+    t.addUser('foreignadmin','other','university_admin');t.addUser('foreignpending','other',undefined,'pending');
+    const as=async(id:string)=>(await t.login(id)).cookie;
+    const [student,mod,uadmin,owner,foreignAdmin]=await Promise.all(['student','mod','uadmin','owner','foreignadmin'].map(as));
+    t.db.prepare("INSERT INTO manual_verification_requests(id,user_id,university_id) VALUES('req1','foreignpending','other')").run();
+    t.db.prepare("INSERT INTO content_reports(id,university_id,reporter_id,target_type,target_id,reason) VALUES('rep1','other','foreignadmin','post','p1','spam')").run();
+    const catalog=await t.send('/api/admin/catalog',{area:'campus',title:'Foreign item',detail:'x',source:'https://example.test/a'},foreignAdmin);
+    assert.equal(catalog.status,201);const foreignItem=(await catalog.json() as {id:string}).id;
+    const patch=(path:string,body:object,cookie:string)=>t.send(path,body,cookie,{},'PATCH');
+    const verify={status:'approved',note:'checked',identityConfirmed:true};
+    // Students and moderators hold no administrator power.
+    for(const [name,cookie] of [['student',student],['moderator',mod]] as const) {
+      assert.equal((await patch('/api/admin/verification/req1',verify,cookie)).status,403,name+' verification');
+      assert.equal((await t.send('/api/admin/roles',{email:'student@example.test',role:'moderator',university:'Obafemi Awolowo University'},cookie)).status,403,name+' roles');
+      assert.equal((await t.send('/api/admin/catalog',{area:'campus',title:'x',detail:'x',source:'https://example.test'},cookie)).status,403,name+' catalog');
+      assert.equal((await t.send('/api/admin/universities',{name:'Mine',slug:'mine'},cookie)).status,403,name+' universities');
+      assert.equal((await t.send('/api/admin/recovery',{email:'foreignpending@example.test',note:'x',identityConfirmed:true},cookie)).status,403,name+' recovery');
+      assert.equal((await t.send('/api/owner/analytics',undefined,cookie)).status,403,name+' analytics');
+    }
+    // A university administrator cannot touch another institution, or the platform.
+    assert.notEqual((await patch('/api/admin/verification/req1',verify,uadmin)).status,200,'foreign verification');
+    assert.equal((t.db.prepare("SELECT status s FROM manual_verification_requests WHERE id='req1'").get() as {s:string}).s,'pending');
+    assert.equal((await patch('/api/admin/reports/rep1',{status:'resolved',note:'x'},uadmin)).status,404,'foreign report');
+    assert.equal((await patch('/api/admin/reports/rep1',{status:'resolved',note:'x'},mod)).status,404,'foreign report as moderator');
+    assert.equal((await patch('/api/admin/catalog/'+foreignItem,{status:'Published'},uadmin)).status,404,'foreign catalog review');
+    // The university field is ignored for a university administrator, so a foreign target is simply not found in their own tenant.
+    assert.equal((await t.send('/api/admin/roles',{email:'foreignadmin@example.test',role:'moderator',university:'Other University'},uadmin)).status,404,'foreign role grant');
+    assert.equal(t.count("SELECT COUNT(*) n FROM user_roles WHERE user_id='foreignadmin' AND role='moderator'"),0);
+    assert.equal((await t.send('/api/admin/roles',{email:'student@example.test',role:'university_admin',university:'Obafemi Awolowo University'},uadmin)).status,400,'cannot mint administrators');
+    assert.equal((await t.send('/api/admin/universities',{name:'Third',slug:'third'},uadmin)).status,403);
+    assert.equal(t.count("SELECT COUNT(*) n FROM catalog WHERE id='"+foreignItem+"' AND status='Pending'"),1);
+    // Catalog writes by a university administrator always land in their own university, whatever the body says.
+    const own=await t.send('/api/admin/catalog',{area:'campus',title:'Own item',detail:'x',source:'https://example.test/b',university:'Other University'},uadmin);
+    assert.equal(own.status,201);
+    assert.equal((t.db.prepare("SELECT university u FROM catalog WHERE title='Own item'").get() as {u:string}).u,'Obafemi Awolowo University');
+    // The platform owner may span tenants.
+    t.db.exec("UPDATE users SET security_question_passed_at='2026-01-01T00:00:00.000Z' WHERE id='foreignpending'");
+    assert.equal((await patch('/api/admin/verification/req1',verify,owner)).status,200);
+    assert.equal((await patch('/api/admin/reports/rep1',{status:'resolved',note:'ok'},owner)).status,200);
   }finally{t.close()}
 });
