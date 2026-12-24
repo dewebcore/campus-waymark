@@ -15,7 +15,8 @@
     "build:worker": "node scripts/build-worker.mjs",
     "check:worker": "node scripts/build-worker.mjs --check",
     "test:js": "WORKER_ENTRY=../worker/index.js node --experimental-strip-types --test tests/release.test.ts",
-    "verify": "npm run typecheck && npm run build:worker && npm test && npm run test:js && npm run build && npm run build:github-pages"
+    "verify": "npm run typecheck && npm run build:worker && npm test && npm run test:js && npm run build && npm run build:github-pages",
+    "deploy:worker": "node scripts/deploy-worker.mjs"
   },
   "dependencies": {
     "leaflet": "^1.9.4",
