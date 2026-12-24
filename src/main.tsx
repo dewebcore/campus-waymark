@@ -83,6 +83,8 @@ function App() {
  const revRef=useRef(0),dirtyRef=useRef(false),skipDirtyRef=useRef(false),inflightRef=useRef(false),retriesRef=useRef(0),deletedRef=useRef(new Set<string>()),workspaceRef=useRef<Workspace>(null as unknown as Workspace);
  const [retryTick,setRetryTick]=useState(0),[catalogTick,setCatalogTick]=useState(0),[catalogFailed,setCatalogFailed]=useState(false);
  const mobile=useMedia('(max-width:720px)');
+ const [updateWorker,setUpdateWorker]=useState<ServiceWorker|null>(null);
+ useEffect(()=>{const listen=(event:Event)=>setUpdateWorker((event as CustomEvent<ServiceWorker>).detail);window.addEventListener('waymark-update',listen);return()=>window.removeEventListener('waymark-update',listen)},[]);
  const [catalog,setCatalog]=useState<Entry[]>([]);
  const [connection,setConnection]=useState('Local workspace');
  const [nextOffset,setNextOffset]=useState<number|null>(null);
@@ -277,8 +279,9 @@ function App() {
  {catalogFailed&&<div className="notice" role="alert">Campus content could not be loaded. Your own entries are unaffected. <button className="text-button" onClick={()=>setCatalogTick(t=>t+1)}>Retry</button></div>}
  {nextOffset!==null&&<button className="text-button load-more" onClick={loadMore} disabled={loadingCatalog}>Load more catalog entries</button>}
  </>}
+ {updateWorker&&<div className="notice" role="status" style={{position:'fixed',left:12,right:12,bottom:12,zIndex:50}}>A new version of Campus Waymark is ready. <button className="text-button" onClick={()=>applyUpdate(updateWorker)}>Reload now</button></div>}
  {toasts.host}
- <footer>Campus Waymark · Independent student workspace · {workspace.profile.university}</footer>
+ <footer>Campus Waymark · Independent student workspace · {workspace.profile.university} · build {typeof __BUILD_ID__==='string'?__BUILD_ID__:'dev'}</footer>
  </div></main>
  {editing&&<EntryEditor entry={editing} onSave={save} onClose={()=>setEditing(null)} onRemove={id=>void confirmDialog.ask('Remove this entry? This cannot be undone.',true).then(ok=>{if(ok)remove(id)})} existing={personal(editing)}/>}
  {confirmDialog.dialog}
@@ -403,7 +406,29 @@ function EntryEditor({entry,onSave,onClose,onRemove,existing}:{entry:Entry;onSav
  <div className="form-actions"><button className="primary">Save entry</button>{existing&&<button type="button" className="danger" onClick={()=>onRemove(entry.id)}>Remove</button>}</div>
  </form></div></div>
 }
-createRoot(document.getElementById('root')!).render(<App/>);
+// A rendering error must never leave a blank screen. Planner data is stored on the device and is not touched.
+class ErrorBoundary extends React.Component<{children:React.ReactNode},{failed:boolean}> {
+  state={failed:false};
+  static getDerivedStateFromError() { return {failed:true}; }
+  componentDidCatch(error:Error) { console.error('render_failed',error.name); }
+  render() {
+    if(!this.state.failed)return this.props.children;
+    return <main style={{maxWidth:480,margin:'20vh auto',padding:24,fontFamily:'system-ui,sans-serif'}} role="alert"><h1>Something went wrong</h1><p>Your saved planner data is safe on this device. Reload to continue.</p><button className="primary" onClick={()=>window.location.reload()}>Reload</button></main>;
+  }
+}
+createRoot(document.getElementById('root')!).render(<ErrorBoundary><App/></ErrorBoundary>);
 
-if (import.meta.env.PROD && 'serviceWorker' in navigator) window.addEventListener('load', () => { navigator.serviceWorker.register(import.meta.env.BASE_URL+'sw.js',{scope:import.meta.env.BASE_URL}).catch(() => {}); });
+// A new build waits until the student chooses to reload, so nothing in progress is interrupted.
+let reloadRequested = false;
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (reloadRequested) window.location.reload(); });
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register(import.meta.env.BASE_URL+'sw.js',{scope:import.meta.env.BASE_URL,updateViaCache:'none'}).then(registration => {
+      const announce = () => { if (registration.waiting && navigator.serviceWorker.controller) window.dispatchEvent(new CustomEvent('waymark-update',{detail:registration.waiting})); };
+      announce();
+      registration.addEventListener('updatefound', () => { const worker = registration.installing; worker?.addEventListener('statechange', () => { if (worker.state === 'installed') announce(); }); });
+    }).catch(() => {});
+  });
+}
+export function applyUpdate(worker: ServiceWorker) { reloadRequested = true; worker.postMessage('skip-waiting'); }
 
