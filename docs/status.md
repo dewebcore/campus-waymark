@@ -46,3 +46,22 @@ These were in the brief and do **not** exist. They are listed so nobody assumes 
 | Verified OAU location data | campus navigation |
 | `AI_COST_INPUT_USD_PER_M`, `AI_COST_OUTPUT_USD_PER_M` (current model prices) | AI cost estimate in analytics |
 | Workers paid plan if sign up hits the CPU limit | password hashing |
+
+## Production readiness audit (December 2026)
+
+Fixed in this audit, each with a test:
+
+* Owner bootstrap could not succeed once an administrator had been assigned by hand, and every failure looked the same. It now adopts that account without changing it, explains configuration and input problems, and logs the real reason for the operator.
+* CORS did not allow `DELETE`, so deleting study materials or campus locations from the Pages site was blocked by the browser.
+* Only some routes required an `Origin` header on writes. All writes now do.
+* AI cost accounting ignored the model's thinking tokens. They are now counted as output tokens. Added an optional platform wide daily request ceiling and made a failed usage log write no longer refund a delivered answer.
+* The service worker could pin an old build from the HTTP cache and never removed old assets. It now revalidates, prunes, and offers a Reload button for new versions.
+* A rendering error left a blank screen. An error boundary now shows a recovery message.
+* Documentation named the wrong D1 database in its commands and described a long finished manual procedure.
+
+Not resolved by this audit:
+
+* **Medium.** No Content Security Policy header. Turnstile, map tiles and Paystack checkout make a safe policy a deliberate piece of work.
+* **Medium.** Password hashing is 100,000 PBKDF2 iterations, the most Workers allow, below current OWASP guidance.
+* **Low.** There is no automated accessibility audit beyond the browser checks (keyboard focus, labels and overflow).
+* Everything under "Not built yet" above, and every item that needs an external service to be exercised for real.

@@ -81,7 +81,7 @@ The Worker exists in two forms that are always generated from each other's sourc
 | `worker/index.ts` | Maintained TypeScript source (imports `shared.ts`, `payments.ts` and others) | `npx wrangler deploy --config worker/wrangler.jsonc` (default, `main` is `index.ts`) and all development |
 | `worker/index.js` | Generated, single self contained ES module with no imports | Dashboard upload or Quick Edit, or `npx wrangler deploy worker/index.js --config worker/wrangler.jsonc` (dry run tested) |
 
-Regenerate with `npm run build:worker`. `npm run check:worker` and the test suite fail if `index.js` is out of date, and `npm run test:js` runs the release tests against `index.js` itself. Do not edit `index.js` by hand.
+Deploy the TypeScript with `npm run deploy:worker`, which also stamps the build ID shown by `/api/status`. Regenerate the JavaScript with `npm run build:worker`. `npm run check:worker` and the test suite fail if `index.js` is out of date, and `npm run test:js` runs the release tests against `index.js` itself. Do not edit `index.js` by hand.
 
 The Worker also needs the D1 binding `DB`, the assets binding `ASSETS` (the `dist` folder, built by `npm run build`) and the vars and secrets listed in this document. Pasting `index.js` into the dashboard alone does not create bindings or serve the web app: set the bindings in the Worker's settings, and deploy `dist` through Pages or `wrangler deploy`. `run_worker_first` for `/api/*` is part of the assets configuration in `wrangler.jsonc`.
 
@@ -107,7 +107,7 @@ There is no way to become owner through registration. The server grants the role
 * `OWNER_EMAIL` (Cloudflare secret) names the one authorised address, and the request uses that address.
 * `OWNER_BOOTSTRAP_SECRET` (Cloudflare secret, at least 32 characters) is presented and matches.
 * That exact secret has never been used before. Only its hash is remembered, so it cannot be replayed.
-* No other platform administrator exists.
+* Either no platform administrator exists yet, or the only one is that same account (see "Owner assigned by hand" below).
 
 **First setup**
 
@@ -129,7 +129,11 @@ The claim creates the account if it does not exist, or takes over a pre register
 2. Repeat step 3 with the owner email and a new password. A new secret is accepted once, only for the recorded owner; it replaces the password, signs out every session, revokes recovery codes and writes `owner_recovered` to the audit log.
 3. Delete the secret again.
 
-Every refusal returns the same message, so the endpoint reveals nothing about which condition failed. Attempts are rate limited and need a Turnstile token. Because this is not a verified email loop (no mail provider is configured), the Cloudflare secrets are what proves ownership: keep access to the Cloudflare account protected with two factor authentication.
+**Owner assigned by hand (adoption).** If the platform administrator role was granted directly in the database before any claim existed, the claim endpoint is not locked out. With the correct secret, `OWNER_EMAIL` and that account's *current* password, it records the account as owner of record and consumes the secret. It changes nothing else: the password, sessions and roles stay as they were, and `owner_adopted` is written to the audit log. After that, rotation based recovery works as described above. Adoption is refused when more than one administrator exists or when the administrator is a different account.
+
+**Reading the response.** The endpoint says plainly when owner setup is switched off (`503`: `OWNER_EMAIL` or a 32 character `OWNER_BOOTSTRAP_SECRET` is missing), when a field is missing or the password length is wrong (`400`), and when the security check failed (`403`). It deliberately gives one generic refusal for a wrong email, wrong or already used secret, wrong password or an existing administrator, so an attacker learns nothing. To see the real reason as the operator, run `npx wrangler tail campus-waymark-server` and repeat the attempt: each refusal logs an `owner_claim_refused` line with a reason code, never a secret or a password. Attempts are limited to 5 per 15 minutes per address.
+
+Every other refusal returns the same message, so the endpoint reveals nothing about which condition failed. Attempts are rate limited and need a Turnstile token. Because this is not a verified email loop (no mail provider is configured), the Cloudflare secrets are what proves ownership: keep access to the Cloudflare account protected with two factor authentication.
 
 ## Payments (Paystack)
 
@@ -190,6 +194,7 @@ Set these in Cloudflare (Settings → Variables and Secrets):
 | Name | Type | Notes |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Secret | Create it in Google AI Studio. Restrict it and set a spending cap in Google Cloud |
+| `AI_DAILY_REQUEST_CAP` | Plain variable (optional) | A whole number. Platform wide ceiling on successful AI requests per UTC day, across all students, to bound spend whatever the per student quotas add up to. Unset means no ceiling. Reached ceiling answers 503 "at capacity" and does not use up anyone's monthly allowance |
 | `GEMINI_MODEL` | Plain variable or secret | A model name that your key can use. There is deliberately no default, because Google retires names over time. Until both are set the assistant answers 503 and the app says it is not switched on |
 
 Behaviour: `POST /api/ai/ask` needs a session, is rate limited, reserves one request from the student's monthly allowance before calling Google, and gives it back if Google fails. Answers are grounded only in published and verified catalog entries for the student's own university; the system instruction forbids stating venues, deadlines, fees or policies that are not in those entries, and every answer is returned with a notice that it is AI guidance and not official information. Token counts per call go to `ai_usage_log` (no prompts or answers are stored). Check cost with:
@@ -214,7 +219,7 @@ The reference URL `https://campus-waymark.pages.dev` is not proof of an active d
 
 ## Current deployment record
 
-Last recorded production state (before this release): migrations 0001–0005 baselined, OAU the only tenant, no accounts or published catalog. This release (migrations 0006 and 0007, recovery, Paystack, owner claim, sync) has been tested locally only and has not been applied or deployed to production. Email delivery and live payments are not configured or tested.
+Read only inspection of the live D1 database on 24 December 2026: migrations 0001 to 0011 are recorded as applied, including both files numbered `0007`. It held one university, one account (the platform administrator, assigned by hand), no owner claim row and no campus locations. Email delivery, Paystack and Gemini results against real services are not recorded here because they have not been exercised. The Worker version actually running is shown by `build` in `/api/status` and the frontend version by the footer.
 
 ## Study Workspace
 
@@ -255,4 +260,14 @@ Applies after migration `0011_invitations_notification_prefs.sql`.
 
 ## Migration numbering
 
-There are two files numbered `0007` (`0007_university_maps.sql` and `0007_workspace_revision.sql`). Wrangler records migrations by file name, so both apply, in name order. Do not rename either: on a database that already applied one, a rename would run its `ALTER TABLE` again and fail. Run `npx wrangler d1 migrations list campus-waymark --remote --config worker/wrangler.jsonc` first and apply only what is listed.
+There are two files numbered `0007` (`0007_university_maps.sql` and `0007_workspace_revision.sql`). Wrangler records migrations by file name, so both apply, in name order. Do not rename either: on a database that already applied one, a rename would run its `ALTER TABLE` again and fail. Run `npx wrangler d1 migrations list campus-waymark-db --remote --config worker/wrangler.jsonc` first and apply only what is listed.
+
+## Service worker and updates
+
+`public/sw.js` caches only the public app shell, the icon, the manifest and hashed build assets. It never handles requests to `/api/`, and cross origin API calls never reach it, so no signed in response is ever stored. Page loads go to the network first. On install it re-fetches the shell with `cache: 'reload'` so an old copy in the browser's HTTP cache cannot pin an old build, and it deletes assets from earlier builds. When a new version is installed the app shows "A new version is ready" with a Reload button; nothing reloads until the student chooses. `public/_headers` keeps `/sw.js` uncached and `/assets/*` immutable.
+
+## Request rules enforced by the Worker
+
+* Every request that changes data (anything but GET, HEAD and OPTIONS) must carry an `Origin` header from this app's own origin or one of the two frontends. Anything else is refused with 403 before authentication. The Paystack webhook is the one exception, because it is authenticated by its signature instead.
+* CORS allows credentials only for those origins, with methods GET, POST, PUT, PATCH, DELETE and OPTIONS.
+* Unexpected errors return a generic message and a request id. The details (error name, never the message body or any secret) go to the Worker log.
