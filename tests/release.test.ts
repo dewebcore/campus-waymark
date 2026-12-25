@@ -844,3 +844,11 @@ test('admin routes: role matrix and tenant isolation hold for every state change
     assert.equal((await patch('/api/admin/reports/rep1',{status:'resolved',note:'ok'},owner)).status,200);
   }finally{t.close()}
 });
+
+test('no university is assumed when a request names none',async()=>{
+  const t=await setup();
+  t.db.prepare("INSERT INTO catalog(id,university,area,title,detail,source,status,verification) VALUES (?,?,?,?,?,?,?,?)").run('n1','Obafemi Awolowo University','guide','OAU only','x','','Published','Unverified');
+  const body=await (await t.send('/api/catalog')).json() as {items:unknown[]};
+  assert.equal(body.items.length,0);
+  assert.equal((await t.send('/api/auth/register',{email:'z@example.test',password:'long-password-123',name:'Z',securityQuestion:'x',securityAnswer:'a long private phrase',turnstileToken:'t'})).status,400);
+});

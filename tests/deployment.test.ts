@@ -63,8 +63,8 @@ test('account sessions persist workspaces and keep student records separate', as
     assert.equal(oversized.status,400);
     assert.match(await oversized.text(),/Request too large/);
     const securityQuestion='What private phrase did you choose for manual student verification?';
-    assert.equal((await send('/api/auth/register','POST',{name:'Student One',email:'one@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'200',securityQuestion,securityAnswer:'a private phrase only I know',turnstileToken:'forged-token'})).status,403);
-    const registration=await send('/api/auth/register','POST',{name:'Student One',email:'one@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'200',securityQuestion,securityAnswer:'a private phrase only I know',turnstileToken:'register-token'});
+    assert.equal((await send('/api/auth/register','POST',{name:'Student One',email:'one@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'200',university:'Obafemi Awolowo University',securityQuestion,securityAnswer:'a private phrase only I know',turnstileToken:'forged-token'})).status,403);
+    const registration=await send('/api/auth/register','POST',{name:'Student One',email:'one@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'200',university:'Obafemi Awolowo University',securityQuestion,securityAnswer:'a private phrase only I know',turnstileToken:'register-token'});
     assert.equal(registration.status,202);
     assert.equal(registration.headers.get('set-cookie'),null);
     const secondUniversityRegistration=await send('/api/auth/register','POST',{name:'Student Two',email:'two@example.test',password:'correct horse battery staple',faculty:'Engineering',department:'Civil',level:'200',university:'Example University',securityQuestion,securityAnswer:'another private phrase only I know',turnstileToken:'register-token'});
@@ -114,7 +114,7 @@ test('account sessions persist workspaces and keep student records separate', as
     const provisioned=await send('/api/admin/universities','POST',{name:'North Example University',slug:'north-example'},cookieHeader);
     assert.equal(provisioned.status,201);
     assert.equal((await send('/api/admin/roles','POST',{email:'one@example.test',university:'Obafemi Awolowo University',role:'moderator'},cookieHeader)).status,200);
-    const pendingRegistration=await send('/api/auth/register','POST',{name:'Student Three',email:'three@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'100',securityQuestion,securityAnswer:'third private phrase for student one',turnstileToken:'register-token'});
+    const pendingRegistration=await send('/api/auth/register','POST',{name:'Student Three',email:'three@example.test',password:'correct horse battery staple',faculty:'Science',department:'Physics',level:'100',university:'Obafemi Awolowo University',securityQuestion,securityAnswer:'third private phrase for student one',turnstileToken:'register-token'});
     assert.equal(pendingRegistration.status,202);
     await send('/api/auth/verification/check','POST',{email:'three@example.test',securityQuestion,securityAnswer:'third private phrase for student one',turnstileToken:'manual-three'},cookieHeader);
     const verificationQueue=await send('/api/admin/verification','GET',undefined,cookieHeader);
