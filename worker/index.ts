@@ -107,7 +107,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     return json({verification:{status:'pending',message:'If the account details were correct, the manual review record was updated. An operator must still verify your student identity in person or through a trusted channel.'}},202);
   }
   if(url.pathname==='/api/catalog'&&request.method==='GET') {
-    const university=url.searchParams.get('university')||'Obafemi Awolowo University';
+    const university=url.searchParams.get('university')||'';
     const area=url.searchParams.get('area')||'';
     const search=likePattern(url.searchParams.get('q'));
     const limit=Math.min(100,Math.max(1,Math.floor(Number(url.searchParams.get('limit'))||50)));
@@ -133,9 +133,9 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
     const faculty=text(body.faculty,160),department=text(body.department,160),level=text(body.level,40);
     const securityQuestion=text(body.securityQuestion,160,true),securityAnswer=text(body.securityAnswer,128,true);
     const turnstileToken=text(body.turnstileToken,2048,true);
-    const university=text(body.university,160)||'Obafemi Awolowo University';
-    if(!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!name||faculty===null||department===null||level===null||password.length<12||password.length>128||securityQuestion!==manualQuestion||!securityAnswer||securityAnswer.length<12||!turnstileToken)
-      return json({error:'Enter your profile details, a password of 12–128 characters, a 12–128 character private verification phrase, and complete the security check.'},400);
+    const university=text(body.university,160);
+    if(!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!name||!university||faculty===null||department===null||level===null||password.length<12||password.length>128||securityQuestion!==manualQuestion||!securityAnswer||securityAnswer.length<12||!turnstileToken)
+      return json({error:'Select your university and enter your profile details, a password of 12–128 characters, a 12–128 character private verification phrase, and complete the security check.'},400);
     if(!await rateAllowed(request,env,'register',email,5))return json({error:'Too many registration attempts. Try again in 15 minutes.'},429);
     const challenge=await verifyTurnstile(request,env,turnstileToken,'register');
     if(!challenge.ok)return json({error:challenge.unavailable?'Bot protection is temporarily unavailable. Try again later.':'Security check failed. Please complete it again.'},challenge.unavailable?503:403);
@@ -148,7 +148,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
         .bind(userId,email,passwordStored,name,faculty,department,level,universityRow.id,securityQuestion,answerStored).run();
       await env.DB.prepare("INSERT INTO manual_verification_requests(id,user_id,university_id,reason) VALUES(?,?,?,'New student account')")
         .bind(crypto.randomUUID(),userId,universityRow.id).run();
-      return json({verification:{status:'pending',message:'Your account is waiting for manual student verification. You can sign in after a Cloudflare administrator approves it.'}},202);
+      return json({verification:{status:'pending',message:'Your account is awaiting verification by your institution. You can sign in once it is approved.'}},202);
     }catch{return json({error:'An account with this email may already exist.'},409)}
   }
   if(url.pathname==='/api/auth/login'&&request.method==='POST') {
@@ -171,7 +171,7 @@ async function routeApi(request:Request,env:Env,url:URL,defer:Defer):Promise<Res
       return json({error:'Email or password is incorrect.',challengeRequired:await failureCount(request,env,email)>=3},401);
     }
     await clearFailures(request,env,email);
-    if(row.verification_status!=='verified')return json({error:row.verification_status==='rejected'?'This account was not approved. Contact the Campus Waymark administrator.':'Your account is waiting for manual student verification.'},403);
+    if(row.verification_status!=='verified')return json({error:row.verification_status==='rejected'?'This account was not approved. Please contact your university administrator.':'Your account is awaiting verification by your institution.'},403);
     const token=base64url(crypto.getRandomValues(new Uint8Array(32)));
     await env.DB.prepare("DELETE FROM sessions WHERE user_id=? AND expires_at<strftime('%Y-%m-%dT%H:%M:%fZ','now')").bind(row.id).run();
     const session=await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) SELECT ?,id,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days') FROM users WHERE id=? AND password_hash=?")
