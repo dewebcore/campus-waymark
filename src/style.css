@@ -64,3 +64,5 @@ img,svg,table{max-width:100%}.content{overflow-x:clip}
 .flashcard{margin:10px 0}.flash-face{width:100%;min-height:96px;display:grid;gap:6px;text-align:left;padding:14px;border-radius:14px;border:1px solid #d8dfc6;background:#fff;transition:transform .15s}.flash-face:active{transform:scale(.99)}.flash-face small{opacity:.65}
 .quiz{margin:14px 0;display:grid;gap:8px}.quiz-option{text-align:left;border:1px solid #d8dfc6;border-radius:10px;background:#fff;padding:10px 12px;transition:background .15s}.quiz-option.right{background:#dff3d4;border-color:#6aa65a}.quiz-option.wrong{background:#f8dcd7;border-color:#c0584a}
 .study-schedule{padding-left:20px;display:grid;gap:6px}.pill.on{background:#173d35;color:#fff}
+
+.password-row{display:flex;align-items:center;gap:8px}.password-row input{flex:1;min-width:0}.password-row .text-button{flex:none;min-width:48px}

@@ -62,3 +62,9 @@ export function useMedia(query:string) {
   useEffect(()=>{const media=window.matchMedia(query),update=()=>setMatches(media.matches);update();media.addEventListener('change',update);return()=>media.removeEventListener('change',update)},[query]);
   return matches;
 }
+
+// Password field with a show/hide toggle. Pass aria-label so the field keeps its own accessible name.
+export function PasswordInput(props:React.InputHTMLAttributes<HTMLInputElement>) {
+  const [visible,setVisible]=useState(false),what=String(props['aria-label']||'password').toLowerCase();
+  return <span className="password-row"><input {...props} type={visible?'text':'password'}/><button type="button" className="text-button" aria-pressed={visible} aria-label={(visible?'Hide ':'Show ')+what} onClick={()=>setVisible(v=>!v)}>{visible?'Hide':'Show'}</button></span>;
+}

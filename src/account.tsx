@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { TurnstileChallenge } from './turnstile';
+import { PasswordInput } from './ui';
 
 // Read one-time codes from the URL fragment (never sent to a server) and remove them from history.
 export const entryLink=(()=>{
@@ -38,7 +39,7 @@ function Protected({action,apiBase,title,label,children,onSubmit}:{action:'recov
     void run(async()=>{try{const result=await onSubmit(values,token);form.reset();return result}finally{setToken('');setVersion(v=>v+1)}})};
   return <form className="form" onSubmit={submit}><h3>{title}</h3>{children}<TurnstileChallenge key={version} apiBase={apiBase} action={action} onToken={setToken}/>{status}<button className="primary" aria-busy={busy} disabled={busy||!token}>{busy?'Working…':label}</button></form>;
 }
-const newPasswordField=<label>New password<input name="newPassword" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/></label>;
+const newPasswordField=<label>New password<PasswordInput aria-label="New password" name="newPassword" autoComplete="new-password" required minLength={12} maxLength={128}/></label>;
 
 export function RecoveryPanel({apiBase}:{apiBase:string}) {
   const emailEnabled=useEmailRecovery(apiBase),[viaEmail,setViaEmail]=useState(false);
@@ -66,8 +67,8 @@ export function OwnerClaim({apiBase}:{apiBase:string}) {
   return <section className="panel account-panel"><Protected apiBase={apiBase} action="owner-claim" title="Claim platform ownership" label="Claim once" onSubmit={(v,turnstileToken)=>api<{message:string}>(apiBase+'/api/bootstrap/claim',{email:v.get('email'),password:v.get('password'),secret:v.get('secret'),turnstileToken}).then(d=>d.message)}>
     <p className="meta">Use the owner email set in Cloudflare and the bootstrap secret. This creates or resets the owner account.</p>
     <label>Owner email<input name="email" type="email" required maxLength={254}/></label>
-    <label>Choose an owner password<input name="password" type="password" autoComplete="new-password" required minLength={12} maxLength={128}/></label>
-    <label>Bootstrap secret<input name="secret" type="password" autoComplete="off" required maxLength={256}/></label>
+    <label>Choose an owner password<PasswordInput aria-label="Owner password" name="password" autoComplete="new-password" required minLength={12} maxLength={128}/></label>
+    <label>Bootstrap secret<PasswordInput aria-label="Bootstrap secret" name="secret" autoComplete="off" required maxLength={256}/></label>
   </Protected></section>;
 }
 export function AdminRecovery({apiBase}:{apiBase:string}) {
