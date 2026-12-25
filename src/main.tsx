@@ -65,7 +65,7 @@ function getApiOrigin() {
  if(window.location.hostname==='dewebcore.github.io'||window.location.hostname==='campus-waymark.pages.dev')return workerApiOrigin;
  return window.location.origin;
 }
-function load(): Workspace { try { const raw=localStorage.getItem(storageKey); if(raw) { const parsed=JSON.parse(raw); if(parsed.profile && Array.isArray(parsed.entries)) return parsed; } } catch {} return structuredClone(initialWorkspace); }
+function load(): Workspace { try { const raw=localStorage.getItem(storageKey); if(raw) { const parsed=JSON.parse(raw); if(parsed.profile && Array.isArray(parsed.entries)) { if(!localStorage.getItem('cw-neutral')){localStorage.setItem('cw-neutral','1');if(parsed.profile.university==='Obafemi Awolowo University')parsed.profile.university='';} return parsed; } } } catch {} return structuredClone(initialWorkspace); }
 function App() {
  const [workspace,setWorkspace]=useState<Workspace>(load);
  const [account,setAccount]=useState<AccountUser|null>(null);
@@ -224,7 +224,7 @@ function App() {
  <div className="nav-label">WORKSPACE</div><nav>{(['overview','actions','study','academic','finance'] as Page[]).map(nav)}</nav>
  <div className="nav-label">EXPLORE</div><nav>{(['campus','onboarding','community','opportunities','announcements'] as Page[]).map(nav)}</nav>
  <div className="side-bottom">{nav('profile')}<div className="side-note" role="status"><span className={'dot '+(sync==='error'?'bad':sync==='saving'||!accountReady?'busy':'')}/><span>{!accountReady?'Checking your account…':account?(sync==='saving'?'Saving to your account…':sync==='error'?'Not synced yet. Saved on this device.':'Synced to your account'):'Saved on this device'}{sync==='error'&&<> <button className="text-button" onClick={()=>setRetryTick(t=>t+1)}>Retry</button></>}<small>{connection}</small></span></div></div></aside>
- <main><div className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{names[page]}</b></div><div className="top-actions"><button className="text-button" onClick={()=>go('announcements')}>Notices{unread.length?' · '+unread.length:''}</button><button className="avatar" onClick={()=>go('profile')} aria-label="Open profile">{workspace.profile.name.charAt(0).toUpperCase()}</button></div></div>
+ <main>{!account&&<section className="panel"><form className="form" onSubmit={e=>e.preventDefault()}><label>{workspace.profile.university?'Your university':'Campus Waymark serves universities across Nigeria. Find yours'}<select value={universities.includes(workspace.profile.university)?workspace.profile.university:''} onChange={e=>{const university=e.target.value;setWorkspace(w=>({...w,profile:{...w.profile,university}}))}}><option value="">Select your university</option>{universities.map(u=><option key={u} value={u}>{u}</option>)}</select><span className="meta">Not listed? Your university has not joined Campus Waymark yet.</span></label></form></section>}<div className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{names[page]}</b></div><div className="top-actions"><button className="text-button" onClick={()=>go('announcements')}>Notices{unread.length?' · '+unread.length:''}</button><button className="avatar" onClick={()=>go('profile')} aria-label="Open profile">{workspace.profile.name.charAt(0).toUpperCase()}</button></div></div>
  <div className="topline" role="progressbar" aria-label="Loading" hidden={accountReady&&!loadingCatalog&&sync!=='saving'}/>
  <div className="content">
  {page==='overview'?<>
@@ -269,7 +269,8 @@ function App() {
  {page==='actions'&&<section className="panel"><div className="panel-head"><h3>Connected priorities</h3></div>{actions.length?actions.map(row):<div className="empty">Your action centre is clear.</div>}</section>}
  {page==='community'&&<CommunityPanel apiBase={apiBase} account={account} toast={toasts.push}/>}
  {(page!=='community'||displayEntries.length>0)&&<><div className="list-head"><h3>{page==='actions'?'Your tasks':page==='community'?'Your saved notes':'Entries'}</h3><div className="list-filters"><select aria-label="Filter by category" value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="">All categories</option>{[...new Set([...blankCategory[page],...all.filter(e=>e.area===page).map(e=>e.category),...(page==='campus'&&showOau?campusDirectory.map(e=>e.category):[])])].map(c=><option key={c}>{c}</option>)}</select><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search entries" aria-label="Search entries"/></div></div>
- {page==='campus'&&<CampusNavigator apiBase={apiBase} university={workspace.profile.university} onSave={(l:CampusLocation)=>save(makeEntry('campus',{title:l.name,category:'Building',detail:(l.description||'')+(l.verified?'':' (unverified location)'),source:'',catalogId:'campus-location-'+l.id,verification:l.verified?'Verified by your university':'Unverified location'}))}/>}
+ {page==='campus'&&!workspace.profile.university&&<div className="notice" role="status">Select your university to see campus information.</div>}
+ {page==='campus'&&workspace.profile.university&&<CampusNavigator apiBase={apiBase} university={workspace.profile.university} onSave={(l:CampusLocation)=>save(makeEntry('campus',{title:l.name,category:'Building',detail:(l.description||'')+(l.verified?'':' (unverified location)'),source:'',catalogId:'campus-location-'+l.id,verification:l.verified?'Verified by your university':'Unverified location'}))}/>}
  {page==='campus'&&showOau&&<section className="panel directory-list"><div className="panel-head"><h3>OAU directory</h3><span className="meta">{directoryResults.length} results</span></div>
  {directoryResults.length?directoryResults.map(item=><div className="entry" key={item.id}><div className="entry-icon"><Icon page="campus"/></div><div className="entry-body"><strong>{item.title}</strong><p>{item.detail}</p><div className="meta">{item.category} · <a href={item.source} target="_blank" rel="noreferrer">OAU source ↗</a></div><div className="row-actions"><button disabled={workspace.entries.some(e=>e.catalogId===item.id)} onClick={()=>save(directoryEntry(item))}>{workspace.entries.some(e=>e.catalogId===item.id)?'Saved':'Save to workspace'}</button></div></div></div>):<div className="empty">No directory matches.</div>}</section>}
  <section className="panel">{displayEntries.length?displayEntries.map(row):<div className="empty">{query||categoryFilter?'No entries match your search.':'No entries yet. Add an entry to start organising this area.'}</div>}</section></>}
@@ -281,7 +282,7 @@ function App() {
  </>}
  {updateWorker&&<div className="notice" role="status" style={{position:'fixed',left:12,right:12,bottom:12,zIndex:50}}>A new version of Campus Waymark is ready. <button className="text-button" onClick={()=>applyUpdate(updateWorker)}>Reload now</button></div>}
  {toasts.host}
- <footer>Campus Waymark · Independent student workspace · {workspace.profile.university} · build {typeof __BUILD_ID__==='string'?__BUILD_ID__:'dev'}</footer>
+ <footer>Campus Waymark · Independent student workspace {workspace.profile.university&&'· '+workspace.profile.university} · build {typeof __BUILD_ID__==='string'?__BUILD_ID__:'dev'}</footer>
  </div></main>
  {editing&&<EntryEditor entry={editing} onSave={save} onClose={()=>setEditing(null)} onRemove={id=>void confirmDialog.ask('Remove this entry? This cannot be undone.',true).then(ok=>{if(ok)remove(id)})} existing={personal(editing)}/>}
  {confirmDialog.dialog}
@@ -301,6 +302,7 @@ function AccountPanel({account,profile,universities,onAuthenticated,onLogout,onF
  const [mode,setMode]=useState<'login'|'register'|'verify'>('login'),[error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[token,setToken]=useState(''),[challengeVersion,setChallengeVersion]=useState(0),[challenge,setChallenge]=useState(false);
  const needsWidget=mode!=='login'||challenge;
  const [selectedUniversity,setSelectedUniversity]=useState(profile.university);
+ useEffect(()=>setSelectedUniversity(profile.university),[profile.university]);
  useEffect(()=>{if(universities.length&&!universities.includes(selectedUniversity))setSelectedUniversity(universities[0])},[universities,selectedUniversity]);
  const apiBase=getApiOrigin();
  if(account)return <section className="panel account-card"><div><span className="pill">Signed in</span><h2>{account.name}</h2><p>{account.email}</p><p className="meta">{account.university} · {account.department||'Department not set'}</p></div><button className="danger" onClick={()=>void onLogout()}>Sign out</button></section>;

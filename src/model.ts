@@ -11,7 +11,7 @@ export type Profile = { name: string; university: string; faculty: string; depar
 export type Workspace = { profile: Profile; entries: Entry[]; readNoticeIds?: string[] };
 export const areas: Area[] = ['academic','finance','campus','onboarding','community','opportunities','announcements','actions'];
 export const initialWorkspace: Workspace = {
-  profile: { name: 'Student', university: 'Obafemi Awolowo University', faculty: '', department: '', level: '' },
+  profile: { name: 'Student', university: '', faculty: '', department: '', level: '' },
   entries: [
     ['Review registration requirements','Check the university’s published guidance before registering.'],
     ['Plan your first week','Add lectures and important dates to your academic planner.'],
