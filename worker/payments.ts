@@ -90,7 +90,7 @@ async function settle(env:Env,row:PaymentRow,provider:PaymentProvider) {
   }
   // Entitlements follow the verified record, never the browser. Both calls are idempotent.
   if(status==='verified'||status==='refunded') {
-    const item=paymentItems(env).find(i=>i.id===row.item_id&&i.universityId===row.university_id);
+    const item=paymentItems(env).find(i=>i.id===row.item_id&&(i.universityId==='*'||i.universityId===row.university_id));
     if(status==='verified'&&item?.grant)await grantSubscription(env,row.id,row.user_id,item.grant.plan,item.grant.days);
     if(status==='refunded')await cancelSubscription(env,row.id);
     await notify(env,row.user_id,row.university_id,item?.grant&&status==='verified'?'premium':'payment','payment:'+row.id+':'+status,status==='verified'?(item?.grant?'Premium is active':'Payment confirmed'):'Payment refunded',row.purpose+(status==='verified'&&item?.grant?'. Your higher limits apply now.':''),{type:'payment',id:row.reference});
@@ -103,7 +103,7 @@ const columns='id,user_id,university_id,provider,reference,amount_minor,currency
 
 export async function paymentRoute(request:Request,env:Env,url:URL,user:UserRow):Promise<Response|null> {
   // Only items whose provider is actually configured are offered; anything else stays invisible.
-  const items=paymentItems(env).filter(item=>item.universityId===user.university_id&&!!providerFor(env,item.provider||'paystack'));
+  const items=paymentItems(env).filter(item=>(item.universityId==='*'||item.universityId===user.university_id)&&!!providerFor(env,item.provider||'paystack'));
   const provider=paystack(env);
   if(url.pathname==='/api/admin/payments'&&request.method==='GET') {
     if(!hasRole(user,['platform_admin','university_admin']))return json({error:'University administrator permission required.'},403);

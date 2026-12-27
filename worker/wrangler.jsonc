@@ -4,7 +4,7 @@
   "compatibility_date": "2026-12-20",
   "preview_urls": false,
   "observability": { "enabled": true, "head_sampling_rate": 1, "redact_query_string": true, "logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true, "persist": true }, "traces": { "enabled": true, "head_sampling_rate": 0.05, "persist": true } },
-  "vars": { "TURNSTILE_SITE_KEY": "0x4AAAAAAG5CPttUapI_ePa8", "PAYSTACK_MODE": "test", "PAYMENT_ITEMS": "[]" },
+  "vars": { "TURNSTILE_SITE_KEY": "0x4AAAAAAG5CPttUapI_ePa8", "PAYSTACK_MODE": "test", "PAYMENT_ITEMS": "[{\"id\":\"exam-pass\",\"universityId\":\"*\",\"label\":\"Exam Pass (6 weeks)\",\"amountMinor\":100000,\"currency\":\"NGN\",\"grant\":{\"plan\":\"premium\",\"days\":42}}]" },
   "assets": { "directory": "../dist", "binding": "ASSETS", "run_worker_first": ["/api/*"], "not_found_handling": "single-page-application" },
   "d1_databases": [
     { "binding": "DB", "database_name": "campus-waymark-db", "database_id": "87b53da7-d89a-4acb-8f9d-fc42e698cde0", "migrations_dir": "migrations" }

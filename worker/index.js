@@ -347,7 +347,7 @@ async function settle(env, row, provider) {
     ]);
   }
   if (status === "verified" || status === "refunded") {
-    const item = paymentItems(env).find((i) => i.id === row.item_id && i.universityId === row.university_id);
+    const item = paymentItems(env).find((i) => i.id === row.item_id && (i.universityId === "*" || i.universityId === row.university_id));
     if (status === "verified" && item?.grant) await grantSubscription(env, row.id, row.user_id, item.grant.plan, item.grant.days);
     if (status === "refunded") await cancelSubscription(env, row.id);
     await notify(env, row.user_id, row.university_id, item?.grant && status === "verified" ? "premium" : "payment", "payment:" + row.id + ":" + status, status === "verified" ? item?.grant ? "Premium is active" : "Payment confirmed" : "Payment refunded", row.purpose + (status === "verified" && item?.grant ? ". Your higher limits apply now." : ""), { type: "payment", id: row.reference });
@@ -358,7 +358,7 @@ async function settle(env, row, provider) {
 var view = (row) => ({ reference: row.reference, purpose: row.purpose, amountMinor: row.amount_minor, currency: row.currency, status: row.status, createdAt: row.created_at });
 var columns = "id,user_id,university_id,provider,reference,amount_minor,currency,purpose,status,created_at,item_id";
 async function paymentRoute(request, env, url, user) {
-  const items = paymentItems(env).filter((item) => item.universityId === user.university_id && !!providerFor(env, item.provider || "paystack"));
+  const items = paymentItems(env).filter((item) => (item.universityId === "*" || item.universityId === user.university_id) && !!providerFor(env, item.provider || "paystack"));
   const provider = paystack(env);
   if (url.pathname === "/api/admin/payments" && request.method === "GET") {
     if (!hasRole(user, ["platform_admin", "university_admin"])) return json({ error: "University administrator permission required." }, 403);
@@ -989,7 +989,7 @@ var premiumKinds = ["concepts", "schedule"];
 var maxFileBytes = 4 * 1024 * 1024;
 var maxChars = 2e5;
 var maxPromptChars = 6e4;
-var limitsFor = (premium) => ({ materials: premium ? 100 : 10, cards: premium ? 20 : 10, questions: premium ? 15 : 5 });
+var limitsFor = (premium) => ({ materials: premium ? 200 : 20, cards: premium ? 30 : 15, questions: premium ? 30 : 10 });
 function chunkText(content) {
   if (/\[\[Page \d+\]\]/.test(content)) {
     return content.split(/(?=\[\[Page \d+\]\])/).map((part) => {
@@ -1210,7 +1210,7 @@ async function studyRoute(request, env, url, user) {
       if (exam && (days2 < 1 || days2 > 60)) return json({ error: "The exam date must be between tomorrow and 60 days away." }, 400);
       extra = "Plan for " + Math.min(Math.max(days2, 1), 60) + " days.";
     }
-    const done2 = await aiCall(env, user, provider, "study_" + kind, () => provider.generate({ system: system2, prompt: "TASK: " + instruction(kind, limits, extra) + "\n\nMATERIAL TITLE: " + material.title + "\nMATERIAL:\n" + material.content.slice(0, maxPromptChars), maxOutputTokens: 4096, json: ["flashcards", "quiz", "schedule"].includes(kind) }));
+    const done2 = await aiCall(env, user, provider, "study_" + kind, () => provider.generate({ system: system2, prompt: "TASK: " + instruction(kind, limits, extra) + "\n\nMATERIAL TITLE: " + material.title + "\nMATERIAL:\n" + material.content.slice(0, maxPromptChars), maxOutputTokens: 8192, json: ["flashcards", "quiz", "schedule"].includes(kind) }));
     if (done2.error) return done2.error;
     let stored = done2.result.text;
     if (["flashcards", "quiz", "schedule"].includes(kind)) {
@@ -1308,7 +1308,7 @@ async function routeApi(request, env, url, defer) {
   if (url.pathname === "/api/payments/webhook/paystack" && request.method === "POST") return paystackWebhook(request, env);
   if (url.pathname === "/api/status" && request.method === "GET") {
     const result = await env.DB.prepare("SELECT 1 AS ready").all();
-    return json({ service: "Campus Waymark", database: result.results[0]?.ready === 1, build: true ? "e636293f" : "dev" });
+    return json({ service: "Campus Waymark", database: result.results[0]?.ready === 1, build: true ? "36dd12df" : "dev" });
   }
   if (url.pathname === "/api/config" && request.method === "GET") return json({ turnstileSiteKey: env.TURNSTILE_SITE_KEY || "", emailRecovery: emailConfigured(env) });
   if (url.pathname === "/api/universities" && request.method === "GET") {

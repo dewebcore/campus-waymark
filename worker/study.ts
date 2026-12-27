@@ -6,7 +6,7 @@ export const kinds=['summary','notes','concepts','flashcards','quiz','schedule']
 type Kind=typeof kinds[number];
 const premiumKinds:Kind[]=['concepts','schedule'];
 const maxFileBytes=4*1024*1024,maxChars=200000,maxPromptChars=60000;
-const limitsFor=(premium:boolean)=>({materials:premium?100:10,cards:premium?20:10,questions:premium?15:5});
+const limitsFor=(premium:boolean)=>({materials:premium?200:20,cards:premium?30:15,questions:premium?30:10});
 
 // Splits on [[Page N]] markers when present, otherwise into fixed size parts, so answers can cite where they came from.
 export type Chunk={label:string;text:string};
@@ -182,7 +182,7 @@ export async function studyRoute(request:Request,env:Env,url:URL,user:UserRow):P
       if(exam&&(days<1||days>60))return json({error:'The exam date must be between tomorrow and 60 days away.'},400);
       extra='Plan for '+Math.min(Math.max(days,1),60)+' days.';
     }
-    const done=await aiCall(env,user,provider,'study_'+kind,()=>provider.generate({system,prompt:'TASK: '+instruction(kind,limits,extra)+'\n\nMATERIAL TITLE: '+material.title+'\nMATERIAL:\n'+material.content.slice(0,maxPromptChars),maxOutputTokens:4096,json:['flashcards','quiz','schedule'].includes(kind)}));
+    const done=await aiCall(env,user,provider,'study_'+kind,()=>provider.generate({system,prompt:'TASK: '+instruction(kind,limits,extra)+'\n\nMATERIAL TITLE: '+material.title+'\nMATERIAL:\n'+material.content.slice(0,maxPromptChars),maxOutputTokens:8192,json:['flashcards','quiz','schedule'].includes(kind)}));
     if(done.error)return done.error;
     let stored:string|null=done.result!.text;
     if(['flashcards','quiz','schedule'].includes(kind)) {
