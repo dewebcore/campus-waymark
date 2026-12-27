@@ -291,7 +291,7 @@ function App() {
  </>}
  {updateWorker&&<div className="notice" role="status" style={{position:'fixed',left:12,right:12,bottom:12,zIndex:50}}>A new version of Campus Waymark is ready. <button className="text-button" onClick={()=>applyUpdate(updateWorker)}>Reload now</button></div>}
  {toasts.host}
- <footer>Campus Waymark · An independent platform, not owned by any university · build {typeof __BUILD_ID__==='string'?__BUILD_ID__:'dev'}</footer>
+ <footer>Campus Waymark · Built for students across Nigeria · build {typeof __BUILD_ID__==='string'?__BUILD_ID__:'dev'}</footer>
  </div></main>
  {editing&&<EntryEditor entry={editing} onSave={save} onClose={()=>setEditing(null)} onRemove={id=>void confirmDialog.ask('Remove this entry? This cannot be undone.',true).then(ok=>{if(ok)remove(id)})} existing={personal(editing)}/>}
  {confirmDialog.dialog}
