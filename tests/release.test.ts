@@ -495,7 +495,7 @@ test('study workspace: materials, ownership, uploads and organisation',async()=>
     const made=await off.send('/api/study/materials',{kind:'text',title:'Cells',course:'BIO101',topic:'Mitosis',text:'Mitosis is the process by which a cell divides into two identical cells.'},c);
     assert.equal(made.status,201,'plain text needs no AI');
     const list=await (await off.send('/api/study/materials',undefined,c)).json() as {items:{id:string;course:string}[];limits:{materials:number}};
-    assert.equal(list.items.length,1);assert.equal(list.limits.materials,10);
+    assert.equal(list.items.length,1);assert.equal(list.limits.materials,20);
     const id=list.items[0].id;
     assert.equal((await off.send('/api/study/materials/'+id+'/generate',{kind:'summary'},c)).status,503,'no AI configured');
     assert.equal((await off.send('/api/study/materials',{kind:'file',title:'x',mimeType:'application/pdf',dataBase64:pdfBase64()},c)).status,503,'PDF reading needs AI');
@@ -517,11 +517,11 @@ test('study workspace: materials, ownership, uploads and organisation',async()=>
   const t=await setup();
   try{
     t.addUser('student');const c=(await t.login('student')).cookie;
-    for(let i=0;i<10;i++)assert.equal((await t.send('/api/study/materials',{kind:'text',title:'M'+i,text:'This is some study material number '+i+'.'},c)).status,201);
-    const over=await t.send('/api/study/materials',{kind:'text',title:'One more',text:'This is some study material number eleven.'},c);
+    for(let i=0;i<20;i++)assert.equal((await t.send('/api/study/materials',{kind:'text',title:'M'+i,text:'This is some study material number '+i+'.'},c)).status,201);
+    const over=await t.send('/api/study/materials',{kind:'text',title:'One more',text:'This is some study material number twenty one.'},c);
     assert.equal(over.status,402);assert.ok(((await over.json()) as {upgrade:boolean}).upgrade);
     t.db.prepare("INSERT INTO subscriptions(id,user_id,plan_id,starts_at,expires_at) VALUES('s1','student','premium','2026-01-01','2099-01-01')").run();
-    assert.equal((await t.send('/api/study/materials',{kind:'text',title:'One more',text:'This is some study material number eleven.'},c)).status,201,'premium raises the limit on the server');
+    assert.equal((await t.send('/api/study/materials',{kind:'text',title:'One more',text:'This is some study material number twenty one.'},c)).status,201,'premium raises the limit on the server');
   }finally{t.close()}
 });
 
@@ -543,9 +543,9 @@ test('study workspace: generation, validation, premium gating, grounded question
     assert.equal((await gen({kind:'nonsense'})).status,400);
     t.provider.ai.reply=()=>'this is not json';
     assert.equal((await gen({kind:'flashcards'})).status,502);assert.equal(used(),1,'unusable output is refunded');
-    t.provider.ai.reply=()=>JSON.stringify(Array.from({length:15},(_,i)=>({front:'Q'+i,back:'A'+i,page:'Page 1'})).concat([{front:'',back:'x',page:''}]));
+    t.provider.ai.reply=()=>JSON.stringify(Array.from({length:25},(_,i)=>({front:'Q'+i,back:'A'+i,page:'Page 1'})).concat([{front:'',back:'x',page:''}]));
     const cards=await (await gen({kind:'flashcards'})).json() as {id:string;content:{front:string}[]};
-    assert.equal(cards.content.length,10,'free plan is capped at 10 cards by the server');
+    assert.equal(cards.content.length,15,'free plan is capped at 15 cards by the server');
     t.provider.ai.reply=()=>JSON.stringify([{question:'Where?',options:['Chloroplast','Nucleus'],answer:0,explanation:'x',page:'Page 1'},{question:'Bad answer index',options:['a','b'],answer:7}]);
     const quiz=await (await gen({kind:'quiz'})).json() as {id:string;content:unknown[]};assert.equal(quiz.content.length,1,'invalid questions are dropped');
     const progress=(outputId:string,index:number,state:string,cookie=c)=>t.send('/api/study/outputs/'+outputId+'/progress',{index,state},cookie);
