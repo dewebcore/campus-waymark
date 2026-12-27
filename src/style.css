@@ -66,3 +66,6 @@ img,svg,table{max-width:100%}.content{overflow-x:clip}
 .study-schedule{padding-left:20px;display:grid;gap:6px}.pill.on{background:#173d35;color:#fff}
 
 .password-row{display:flex;align-items:center;gap:8px}.password-row input{flex:1;min-width:0}.password-row .text-button{flex:none;min-width:48px}
+
+/* Top bar while any request is running; matches .topline */
+html.is-loading::after{content:"";position:fixed;top:0;left:0;right:0;height:3px;z-index:9999;pointer-events:none;background:linear-gradient(90deg,transparent,#7bb36a,transparent);background-size:40% 100%;background-repeat:no-repeat;animation:slide 1.1s linear infinite}

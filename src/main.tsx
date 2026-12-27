@@ -14,6 +14,15 @@ import { TurnstileChallenge } from './turnstile';
 import { AdminPayments, AdminRecovery, EmailVerification, PaymentsAttention, AssistantPanel, OwnerClaim, PaymentsPanel, RecoveryPanel, entryLink, paymentReturn } from './account';
 import './style.css';
 
+// One loading bar for every request the app makes. It waits 200ms so quick requests don't flash.
+let pending=0,timer=0;
+const plainFetch=window.fetch.bind(window);
+window.fetch=async(...args)=>{
+  if(pending++===0)timer=window.setTimeout(()=>document.documentElement.classList.add('is-loading'),200);
+  try{return await plainFetch(...args)}
+  finally{if(--pending===0){clearTimeout(timer);document.documentElement.classList.remove('is-loading')}}
+};
+
 type Page = 'overview' | Area | 'profile' | 'study';
 const names: Record<Page,string> = { overview:'Overview',academic:'Academics',finance:'Finance',campus:'Campus guide',onboarding:'Fresher guide',community:'Community',opportunities:'Opportunities',announcements:'Announcements',actions:'Action centre',profile:'Profile & settings',study:'Study workspace' };
 const paths: Record<Page,React.ReactNode> = {
