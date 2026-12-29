@@ -69,3 +69,10 @@ img,svg,table{max-width:100%}.content{overflow-x:clip}
 
 /* Top bar while any request is running; matches .topline */
 html.is-loading::after{content:"";position:fixed;top:0;left:0;right:0;height:3px;z-index:9999;pointer-events:none;background:linear-gradient(90deg,transparent,#7bb36a,transparent);background-size:40% 100%;background-repeat:no-repeat;animation:slide 1.1s linear infinite}
+.help-dot{display:inline-grid;place-items:center;width:22px;height:22px;margin-left:8px;padding:0;border:1px solid #9db08f;border-radius:50%;font-size:12px;font-weight:750;line-height:1;letter-spacing:0;color:#376649;background:#fffefa;vertical-align:middle;flex:none}
+.guide{position:fixed;right:16px;bottom:16px;width:min(360px,calc(100vw - 32px));max-height:45vh;overflow:auto;z-index:9;background:#fffefa;color:#20372e;border:1px solid #9db08f;border-radius:15px;padding:14px 16px;box-shadow:0 10px 35px #17271f30;font-size:14px;line-height:1.5}
+.guide p{margin:8px 0}.guide-head{display:flex;justify-content:space-between;gap:10px}.guide-head button{font-size:20px;line-height:1}
+.guide-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:flex-end}.guide-actions span{margin-right:auto}
+.guide-target{outline:3px solid #d99a2b;outline-offset:3px;scroll-margin-top:80px}
+.footer-links{display:flex;flex-wrap:wrap;gap:8px 18px;margin-bottom:10px;font-size:12px;overflow-wrap:anywhere}
+.info-page{max-width:720px;line-height:1.65}.info-page h2{font-size:18px;margin:24px 0 4px}.help-item{margin-top:12px;padding:14px 18px}.help-item summary{font-weight:700;cursor:pointer}
