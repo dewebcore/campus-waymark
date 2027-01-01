@@ -11,3 +11,8 @@ test('guidance follows roles',()=>{
   assert.equal(allowed('admin',[]),false);assert.equal(allowed('admin',['moderator']),false);
   assert.equal(allowed('moderator',['moderator']),true);assert.equal(allowed('platform',['university_admin']),false);assert.equal(allowed('platform',['platform_admin']),true);
 });
+import { about, founder } from '../src/about-content.ts';
+test('the crawlable About page matches the in app About page',()=>{
+  const page=readFileSync('public/about/index.html','utf8');
+  for(const text of [founder.name,...about.flatMap(([,body])=>body)])assert.ok(page.includes(text.replaceAll('&','&amp;')),text.slice(0,40));
+});
